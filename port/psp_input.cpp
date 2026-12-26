@@ -8,7 +8,10 @@
  *   L / R    -> DS L / R (In-level: Select drops stored item; L+Select toggles Sub-screen peek; R+Select toggles OSD)
  */
 #include <pspctrl.h>
+#include <pspiofilemgr.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "Nitro/Pad.hpp"
 #include "psp_ds_hw.hpp"
@@ -217,11 +220,48 @@ static void log_first_presses(const SceCtrlData &pad)
     }
 }
 
+/* PSPLink sessions only (host0:): input_script.txt holds "<frame> <pad bits in hex> <frames held>" lines, so that
+ * two builds can be measured on exactly the same play-through. Real buttons still work on top of it.
+ * Pad bits "ffffffff" save the frame as shot_<frame>.raw instead (512x272, 16-bit 565). */
+static uint32_t scripted_buttons(void)
+{
+    static int count = -1;
+    static uint32_t from[128], held[128], bits[128];
+    if (count < 0) {
+        count = 0;
+        char path[300];
+        static char text[4096];
+        snprintf(path, sizeof(path), "%sinput_script.txt", psp_base_dir());
+        SceUID fd = strncmp(path, "host", 4) == 0 ? sceIoOpen(path, PSP_O_RDONLY, 0) : -1;
+        if (fd >= 0) {
+            int n = sceIoRead(fd, text, sizeof(text) - 1);
+            sceIoClose(fd);
+            text[n > 0 ? n : 0] = '\0';
+            for (char *p = text, *end; count < 128; count++) {
+                from[count] = strtoul(p, &end, 10);
+                if (end == p) break;
+                bits[count] = strtoul(end, &p, 16);
+                held[count] = strtoul(p, &p, 10);
+            }
+            psp_log("INPUT: script with %d steps\n", count);
+        }
+    }
+    uint32_t b = 0, now = psp_frame_count();
+    for (int i = 0; i < count; i++)
+        if (now >= from[i] && now < from[i] + held[i]) {
+            if (bits[i] == 0xFFFFFFFFu) psp_ge_request_shot();
+            else b |= bits[i];
+        }
+    return b;
+}
+
 void psp_input_poll(void)
 {
     SceCtrlData pad;
     memset(&pad, 0, sizeof(pad));
     sceCtrlPeekBufferPositive(&pad, 1);
+
+    pad.Buttons |= scripted_buttons();
     apply_pad(pad);
     log_first_presses(pad);
 }

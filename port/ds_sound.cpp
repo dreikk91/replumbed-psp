@@ -64,9 +64,8 @@ struct DsChannel {
     int cur_key;
     int timer_base;
     float base_rate;
-    /* Portamento / pitch sweep (192 Hz smooth glide in semitones) */
+    /* Portamento / pitch sweep (192 Hz smooth glide in semitones toward cur_key) */
     float sweep_start;
-    float sweep_end;
     int sweep_len;
     int sweep_cnt;
     /* LFO vibrato / tremolo */
@@ -104,7 +103,6 @@ struct DsTrack {
     int note_wait;
     int porta_key;
     int porta_sw;
-    int porta_use;
     int porta_time;
     int sweep_pitch;
     int mod_depth;
@@ -138,9 +136,10 @@ static SceUID g_audio_th = -1;
 static SceUID g_snd_sema = -1;
 static int16_t g_mix_buf[2][AUDIO_SAMPLES * 2] __attribute__((aligned(64)));
 
-/* Semitone ratio table: 2^((k - 60) / 12) + Nitro sustain dB & quadratic volume tables */
+/* Semitone ratio table: 2^((k - 60) / 12), Nitro sustain dB, LFO sine & quadratic volume tables */
 #define ENV_DB_MIN (-723 * 128)
 static float g_key_ratio[128];
+static float g_lfo_sin[256];
 static int32_t g_sustain_db[128];
 static uint8_t g_vol_sq[128];
 
@@ -172,19 +171,22 @@ static inline int32_t nitro_calc_decay(int d)
     return 0x1E00 / (126 - d);
 }
 
+static void init_ima_table(void);
+
 static void init_tables(void)
 {
+    init_ima_table();
     for (int k = 0; k < 128; k++)
         g_key_ratio[k] = powf(2.0f, ((float)k - 60.0f) * (1.0f / 12.0f));
+    for (int i = 0; i < 256; i++)
+        g_lfo_sin[i] = sinf((float)i * (6.2831853f / 256.0f));
     g_sustain_db[0] = ENV_DB_MIN;
-    g_sustain_db[127] = 0;
-    for (int s = 1; s < 127; s++) {
-        /* 20 * log10(s / 127) in tenths of a dB, shifted << 7 */
-        float db10 = 200.0f * log10f((float)s * (1.0f / 127.0f));
-        int32_t v = (int32_t)(db10 * 128.0f);
-        if (v < ENV_DB_MIN) v = ENV_DB_MIN;
-        if (v > 0) v = 0;
-        g_sustain_db[s] = v;
+    for (int s = 1; s < 128; s++) {
+        /* Exact Nitro ARM7 DecibelSquare curve: 40 * log10(s / 127) = 2 * SNDi_DecibelTable[s] */
+        int32_t db10 = (int32_t)SNDi_DecibelTable[s] * 2;
+        if (db10 < SND_DECIBEL_MIN) db10 = SND_DECIBEL_MIN;
+        if (db10 > 0) db10 = 0;
+        g_sustain_db[s] = db10 << 7;
     }
     for (int v = 0; v < 128; v++)
         g_vol_sq[v] = (uint8_t)((v * v + 63) / 127);
@@ -263,30 +265,81 @@ static void adpcm_reset(DsChannel* ch)
     ch->adpcm_loop_idx = ch->adpcm_idx;
 }
 
-static int16_t adpcm_next(DsChannel* ch)
+/* One IMA step for every (index, nibble): (difference << 8) | next index */
+static int32_t g_ima_tab[89 * 16];
+
+static void init_ima_table(void)
 {
-    uint32_t s = ch->adpcm_cur_sample;
-    if (s == ch->loop_start) {
-        ch->adpcm_loop_val = ch->adpcm_val;
-        ch->adpcm_loop_idx = ch->adpcm_idx;
+    for (int i = 0; i < 89; i++) {
+        for (int nib = 0; nib < 16; nib++) {
+            int step = k_ima_step[i];
+            int diff = step >> 3;
+            if (nib & 1) diff += step >> 2;
+            if (nib & 2) diff += step >> 1;
+            if (nib & 4) diff += step;
+            if (nib & 8) diff = -diff;
+            int next = i + k_ima_idx[nib & 7];
+            if (next < 0)  next = 0;
+            if (next > 88) next = 88;
+            g_ima_tab[i * 16 + nib] = diff * 256 + next;
+        }
     }
-    ch->adpcm_prev = ch->adpcm_val;
-    uint8_t byte = ch->data[4 + (s >> 1)];
-    uint8_t nib = (s & 1u) ? (byte >> 4) : (byte & 0xFu);
-    int step = k_ima_step[ch->adpcm_idx];
-    int diff = step >> 3;
-    if (nib & 1) diff += step >> 2;
-    if (nib & 2) diff += step >> 1;
-    if (nib & 4) diff += step;
-    if (nib & 8) ch->adpcm_val -= diff;
-    else         ch->adpcm_val += diff;
-    if (ch->adpcm_val < -32768) ch->adpcm_val = -32768;
-    if (ch->adpcm_val >  32767) ch->adpcm_val =  32767;
-    ch->adpcm_idx += k_ima_idx[nib & 7];
-    if (ch->adpcm_idx < 0)  ch->adpcm_idx = 0;
-    if (ch->adpcm_idx > 88) ch->adpcm_idx = 88;
-    ch->adpcm_cur_sample++;
-    return (int16_t)ch->adpcm_val;
+}
+
+/* Adds an ADPCM channel to the mix. Music plays up to a dozen of these at once, at up to 6 source samples per output
+ * sample, so the decoder's state stays in registers. Gains are 20.12 fixed point and move by dgl/dgr per sample. */
+static __attribute__((noinline)) void mix_adpcm(DsChannel* ch, int32_t* acc_l, int32_t* acc_r, int chunk,
+                                                int32_t gl_fp, int32_t gr_fp, int32_t dgl_fp, int32_t dgr_fp)
+{
+    const uint8_t* data = ch->data + 4;
+    const int32_t* tab = g_ima_tab;
+    uint32_t len = ch->length, lstart = ch->loop_start;
+    uint32_t llen = (len > lstart) ? (len - lstart) : 1u;
+    int rep = (ch->repeat_mode == 1 && len > lstart);
+    uint32_t p = ch->pos_fp, step = ch->step_fp;
+    int32_t val = ch->adpcm_val, prev = ch->adpcm_prev, st = ch->adpcm_idx;
+    uint32_t cs = ch->adpcm_cur_sample;
+
+    for (int s = 0; s < chunk; s++) {
+        uint32_t idx = p >> 12;
+        if (__builtin_expect(idx >= len, 0)) {
+            if (!rep) {
+                ch->active = 0;
+                break;
+            }
+            while (idx >= len) idx -= llen;
+            p = (idx << 12) | (p & 0xFFFu);
+            val = prev = ch->adpcm_loop_val;
+            st = ch->adpcm_loop_idx;
+            cs = lstart;
+        }
+        uint32_t need = (idx + 1u < len) ? (idx + 1u) : idx;
+        while (cs <= need) {
+            if (__builtin_expect(cs == lstart, 0)) {
+                ch->adpcm_loop_val = val;
+                ch->adpcm_loop_idx = st;
+            }
+            uint32_t nib = ((uint32_t)data[cs >> 1] >> ((cs & 1u) * 4u)) & 0xFu;
+            int32_t t = tab[(uint32_t)st * 16u + nib];
+            prev = val;
+            val += t >> 8;
+            st = t & 0xFF;
+            val = (val < -32768) ? -32768 : val;
+            val = (val > 32767) ? 32767 : val;
+            cs++;
+        }
+        int32_t smp = prev + (((val - prev) * (int32_t)(p & 0xFFFu)) >> 12);
+        acc_l[s] += (smp * (gl_fp >> 8)) >> 11;
+        acc_r[s] += (smp * (gr_fp >> 8)) >> 11;
+        gl_fp += dgl_fp;
+        gr_fp += dgr_fp;
+        p += step;
+    }
+    ch->pos_fp = p;
+    ch->adpcm_val = val;
+    ch->adpcm_prev = prev;
+    ch->adpcm_idx = st;
+    ch->adpcm_cur_sample = cs;
 }
 
 static int alloc_channel(int want_psg, int want_noise, int prio, uint16_t mask)
@@ -319,19 +372,14 @@ static inline void update_ch_pitch(DsChannel* ch, const DsTrack* tr)
     float offset = 0.0f;
     if (tr && tr->pitch_bend != 0)
         offset += ((float)tr->pitch_bend * (float)tr->pitch_range) * (1.0f / 128.0f);
-    if (ch->sweep_len > 0) {
-        if (ch->sweep_cnt < ch->sweep_len) {
-            float rem = (float)(ch->sweep_len - ch->sweep_cnt) / (float)ch->sweep_len;
-            offset += ch->sweep_start * rem + ch->sweep_end * (1.0f - rem);
-        } else {
-            offset += ch->sweep_end;
-        }
+    if (ch->sweep_len > 0 && ch->sweep_cnt < ch->sweep_len) {
+        float rem = (float)(ch->sweep_len - ch->sweep_cnt) / (float)ch->sweep_len;
+        offset += ch->sweep_start * rem;
     }
     if (ch->mod_depth > 0 && ch->mod_type == 0 && ch->mod_cnt >= ch->mod_delay) {
-        /* Triangle LFO in semitones: range * (depth/127) */
-        int32_t ph = (int32_t)((ch->mod_phase >> 8) & 0xFFu);
-        int32_t tri = (ph < 64) ? ph : (ph < 192) ? (128 - ph) : (ph - 256); /* -64..+64 */
-        offset += ((float)tri * (1.0f / 64.0f)) * ((float)ch->mod_depth * (1.0f / 127.0f)) * (float)ch->mod_range;
+        /* Nitro sine LFO in semitones: range * (depth/127) */
+        uint32_t ph = (ch->mod_phase >> 8) & 0xFFu;
+        offset += g_lfo_sin[ph] * ((float)ch->mod_depth * (1.0f / 127.0f)) * (float)ch->mod_range;
     }
 
     if (ch->type == 3) {
@@ -359,33 +407,29 @@ static inline void update_ch_pitch(DsChannel* ch, const DsTrack* tr)
 static void setup_ch_sweep(DsChannel* ch, const DsPlayer* pl, DsTrack* tr, int eff_key, int len)
 {
     ch->sweep_start = 0.0f;
-    ch->sweep_end = 0.0f;
     ch->sweep_len = 0;
     ch->sweep_cnt = 0;
 
     int eff_tempo = (pl->tempo * pl->tempo_ratio) >> 8;
     if (eff_tempo < 1) eff_tempo = 120;
 
-    if (tr->porta_use || tr->porta_sw) {
-        int diff = tr->porta_key - eff_key;
-        if (diff != 0) {
-            ch->sweep_start = (float)diff;
-            if (tr->porta_time == 0) {
-                int slen = (len > 0) ? ((len * 240) / eff_tempo) : 1;
-                ch->sweep_len = slen > 0 ? slen : 1;
-            } else {
-                int adiff = diff < 0 ? -diff : diff;
-                int slen = (tr->porta_time * tr->porta_time * adiff) >> 11;
-                ch->sweep_len = slen > 0 ? slen : 1;
-            }
+    /* Nitro ARM7: both portamento (0xC9/0xCE) and 0xE3 SWEEP_PITCH sweep FROM
+     * (eff_key + sweep_pitch_64/64) TO eff_key so the note ends on pitch. */
+    int sweep_pitch_64 = tr->sweep_pitch;
+    if (tr->porta_sw)
+        sweep_pitch_64 += (tr->porta_key - eff_key) << 6;
+
+    if (sweep_pitch_64 != 0) {
+        ch->sweep_start = (float)sweep_pitch_64 * (1.0f / 64.0f);
+        if (tr->porta_time == 0) {
+            int slen = (len > 0) ? ((len * 240) / eff_tempo) : 0;
+            ch->sweep_len = slen;
+        } else {
+            /* Timed sweep: (abs(sweep_pitch_64) * porta_time^2) >> 11 in 192 Hz ticks */
+            int abs_p = (sweep_pitch_64 < 0) ? -sweep_pitch_64 : sweep_pitch_64;
+            int slen = (abs_p * tr->porta_time * tr->porta_time) >> 11;
+            ch->sweep_len = (slen > 0) ? slen : 1;
         }
-        tr->porta_use = 0;
-    } else if (tr->sweep_pitch != 0) {
-        /* 0xE3 SWEEP_PITCH: sweeps from eff_key to eff_key + sweep_pitch/64 over note length */
-        ch->sweep_start = 0.0f;
-        ch->sweep_end = (float)tr->sweep_pitch * (1.0f / 64.0f);
-        int slen = (len > 0) ? ((len * 240) / eff_tempo) : 16;
-        ch->sweep_len = slen > 0 ? slen : 1;
     }
     tr->porta_key = eff_key;
 }
@@ -749,19 +793,59 @@ static void exec_seq_op(int pl_idx, int tr_idx, int exec, int ov_mode)
         }
         break;
     }
-    case 0xC9: /* PORTA_KEY (sets starting key & enables portamento for next note) */
+    case 0xC9: /* PORTA_KEY: sets starting key & enables portamento until 0xCE 0 */
     {
         int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode);
         if (exec) {
             tr->porta_key = (int)(v & 0x7F);
-            tr->porta_use = 1;
+            tr->porta_sw = 1;
         }
         break;
     }
-    case 0xCA: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->mod_depth = (int)(v & 0xFF); break; }
-    case 0xCB: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->mod_speed = (int)(v & 0xFF); break; }
-    case 0xCC: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->mod_type  = (int)(v & 0xFF); break; }
-    case 0xCD: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->mod_range = (int)(v & 0xFF); break; }
+    case 0xCA:
+    {
+        int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode);
+        if (exec) {
+            tr->mod_depth = (int)(v & 0xFF);
+            for (int i = 0; i < 16; i++)
+                if (g_ch[i].active && g_ch[i].owner_player == pl_idx && g_ch[i].owner_track == tr_idx)
+                    g_ch[i].mod_depth = tr->mod_depth;
+        }
+        break;
+    }
+    case 0xCB:
+    {
+        int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode);
+        if (exec) {
+            tr->mod_speed = (int)(v & 0xFF);
+            for (int i = 0; i < 16; i++)
+                if (g_ch[i].active && g_ch[i].owner_player == pl_idx && g_ch[i].owner_track == tr_idx)
+                    g_ch[i].mod_speed = tr->mod_speed;
+        }
+        break;
+    }
+    case 0xCC:
+    {
+        int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode);
+        if (exec) {
+            tr->mod_type = (int)(v & 0xFF);
+            for (int i = 0; i < 16; i++)
+                if (g_ch[i].active && g_ch[i].owner_player == pl_idx && g_ch[i].owner_track == tr_idx)
+                    g_ch[i].mod_type = tr->mod_type;
+        }
+        break;
+    }
+    case 0xCD:
+    {
+        int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode);
+        if (exec) {
+            tr->mod_range = (int)(v & 0xFF);
+            for (int i = 0; i < 16; i++)
+                if (g_ch[i].active && g_ch[i].owner_player == pl_idx && g_ch[i].owner_track == tr_idx)
+                    g_ch[i].mod_range = tr->mod_range;
+        }
+        break;
+    }
     case 0xCE: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->porta_sw  = (v != 0); break; }
     case 0xCF: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->porta_time = (int)(v & 0xFF); break; }
     case 0xD0: { int32_t v = read_arg_ov(pl_idx, tr->pc, 0, ov_mode); if (exec) tr->attack  = (int)(v & 0x7F); break; }
@@ -862,7 +946,9 @@ static void tick_sequencers(void)
         if (!pl->active) continue;
         if (pl->paused) { pl_mask |= (1u << i); continue; }
 
-        pl->tempo_acc += (pl->tempo * pl->tempo_ratio) >> 8;
+        int step_tempo = (pl->tempo * pl->tempo_ratio) >> 8;
+        if (step_tempo < 1) step_tempo = 1;
+        pl->tempo_acc += step_tempo;
         while (pl->tempo_acc >= 240) {
             pl->tempo_acc -= 240;
             pl->tick_counter++;
@@ -881,8 +967,23 @@ static void tick_sequencers(void)
                 }
             }
             if (!any) {
-                pl->active = 0;
-                break;
+                /* Release any stray tied notes and keep ticking until finite note_len notes finish */
+                int any_pending = 0;
+                for (int c = 0; c < 16; c++) {
+                    DsChannel* ch = &g_ch[c];
+                    if (ch->active && ch->owner_player == i) {
+                        if (ch->note_len == -1) {
+                            ch->note_len = 0;
+                            ch->env_stage = 3;
+                        } else if (ch->note_len > 0) {
+                            any_pending = 1;
+                        }
+                    }
+                }
+                if (!any_pending) {
+                    pl->active = 0;
+                    break;
+                }
             }
         }
         if (pl->active) pl_mask |= (1u << i);
@@ -904,7 +1005,8 @@ static void tick_sequencers(void)
                 if (ch->mod_cnt < ch->mod_delay) {
                     ch->mod_cnt++;
                 } else {
-                    ch->mod_phase += (uint32_t)ch->mod_speed * 6u;
+                    /* Exact Nitro ARM7 LFO rate: speed * 128 over 65536 = 6.0 Hz at speed=16 */
+                    ch->mod_phase += (uint32_t)ch->mod_speed * 128u;
                     if (ch->mod_type == 0) pitch_dirty = 1;
                 }
             }
@@ -963,7 +1065,18 @@ static void mix_audio_block(int16_t* out, int nsamples)
             if (!ch->active) continue;
 
             /* Nitro quadratic (dB-square) velocity/track/expression/player gain curve in 0..4096 */
-            int32_t env_vol = (ch->owner_player >= 0) ? db_to_vol127(ch->env_db >> 7) : 127;
+            int32_t env_db10 = ch->env_db >> 7;
+            int32_t pan_r = ch->pan;
+            if (ch->owner_player >= 0 && ch->mod_depth > 0 && ch->mod_cnt >= ch->mod_delay) {
+                float lfo = g_lfo_sin[(ch->mod_phase >> 8) & 0xFFu] * ((float)ch->mod_depth * (1.0f / 127.0f)) * (float)ch->mod_range;
+                if (ch->mod_type == 1) {
+                    env_db10 += (int32_t)(lfo * 60.0f);
+                } else if (ch->mod_type == 2) {
+                    pan_r += (int32_t)(lfo * 64.0f);
+                    if (pan_r < 0) pan_r = 0; else if (pan_r > 127) pan_r = 127;
+                }
+            }
+            int32_t env_vol = (ch->owner_player >= 0) ? db_to_vol127(env_db10) : 127;
             int32_t gain = ((int32_t)g_vol_sq[ch->volume & 127] * env_vol) >> 2; /* 0..4032 */
             if (ch->owner_player >= 0) {
                 gain = (gain * (int32_t)g_vol_sq[ch->track_vol & 127]) >> 7;
@@ -971,7 +1084,6 @@ static void mix_audio_block(int16_t* out, int nsamples)
                 gain = (gain * (int32_t)g_vol_sq[ch->player_vol & 127]) >> 7;
             }
             /* Combine gain (0..4032) with pan (0..127) -> target gl/gr ~0..727 centered (~0.355x peak) */
-            int32_t pan_r = ch->pan;
             int32_t pan_l = 127 - pan_r;
             int32_t target_gl = (gain * pan_l * 3) >> 10;
             int32_t target_gr = (gain * pan_r * 3) >> 10;
@@ -1027,6 +1139,8 @@ static void mix_audio_block(int16_t* out, int nsamples)
                 }
                 ch->lfsr = lfsr;
                 ch->pos_fp = p;
+            } else if (ch->data && ch->type == 2) {
+                mix_adpcm(ch, acc_l, acc_r, chunk, gl_fp, gr_fp, dgl_fp, dgr_fp);
             } else if (ch->data) {
                 const uint8_t* data = ch->data;
                 uint32_t len = ch->length;
@@ -1041,12 +1155,6 @@ static void mix_audio_block(int16_t* out, int nsamples)
                         if (rep) {
                             while (idx >= len) idx -= llen;
                             p = (idx << 12) | (p & 0xFFFu);
-                            if (type == 2) {
-                                ch->adpcm_val = ch->adpcm_loop_val;
-                                ch->adpcm_prev = ch->adpcm_loop_val;
-                                ch->adpcm_idx = ch->adpcm_loop_idx;
-                                ch->adpcm_cur_sample = lstart;
-                            }
                         } else {
                             ch->active = 0;
                             break;
@@ -1059,17 +1167,10 @@ static void mix_audio_block(int16_t* out, int nsamples)
                         int32_t s0 = (int32_t)(int8_t)data[idx] << 8;
                         int32_t s1 = (int32_t)(int8_t)data[idx1] << 8;
                         smp = s0 + (((s1 - s0) * frac) >> 12);
-                    } else if (type == 1) {
+                    } else {
                         uint32_t idx1 = (idx + 1u < len) ? (idx + 1u) : (rep ? lstart : idx);
                         int32_t s0 = (int16_t)(data[idx * 2u] | (data[idx * 2u + 1u] << 8));
                         int32_t s1 = (int16_t)(data[idx1 * 2u] | (data[idx1 * 2u + 1u] << 8));
-                        smp = s0 + (((s1 - s0) * frac) >> 12);
-                    } else {
-                        uint32_t need = (idx + 1u < len) ? (idx + 1u) : idx;
-                        while (ch->adpcm_cur_sample <= need && ch->adpcm_cur_sample < len)
-                            adpcm_next(ch);
-                        int32_t s0 = ch->adpcm_prev;
-                        int32_t s1 = ch->adpcm_val;
                         smp = s0 + (((s1 - s0) * frac) >> 12);
                     }
                     acc_l[s] += (smp * (gl_fp >> 8)) >> 11;
@@ -1310,8 +1411,11 @@ static void exec_snd_cmd(const SNDCommand* c)
         for (int i = 0; i < 16; i++) {
             if (g_ch[i].active && (uintptr_t)g_ch[i].data >= start && (uintptr_t)g_ch[i].data < end)
                 g_ch[i].active = 0;
-            if (g_pl[i].active && ((uintptr_t)g_pl[i].base >= start && (uintptr_t)g_pl[i].base < end))
+            if (g_pl[i].active && ((uintptr_t)g_pl[i].base >= start && (uintptr_t)g_pl[i].base < end)) {
                 g_pl[i].active = 0;
+                for (int c = 0; c < 16; c++)
+                    if (g_ch[c].owner_player == i) g_ch[c].active = 0;
+            }
         }
         break;
     }

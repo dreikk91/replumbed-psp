@@ -18,7 +18,7 @@ static Ds3dScene g_scenes[2];
 static int g_build_idx = 0;
 
 /* Matrix stacks (4x4 column-major / DS row-major: DS transforms row-vector v * M) */
-struct Mat4 { float m[16]; };
+struct alignas(16) Mat4 { float m[16]; }; /* 16-byte aligned for the VFPU (never on a Nitro stack) */
 
 static int g_mtx_mode = 0;
 static Mat4 g_proj_mtx;
@@ -26,7 +26,6 @@ static Mat4 g_pos_mtx;
 static Mat4 g_vec_mtx;
 static Mat4 g_tex_mtx;
 static Mat4 g_clip_mtx;
-static int  g_clip_dirty = 1;
 
 static Mat4 g_proj_stack[2];
 static int  g_proj_sp = 0;
@@ -34,15 +33,29 @@ static Mat4 g_pos_stack[32];
 static Mat4 g_vec_stack[32];
 static int  g_pv_sp = 0;
 
-/* Current GX vertex / material / lighting state */
-static float g_cur_vx = 0.0f, g_cur_vy = 0.0f, g_cur_vz = 0.0f;
-static float g_cur_s = 0.0f, g_cur_t = 0.0f;
-static float g_cur_raw_s = 0.0f, g_cur_raw_t = 0.0f;
-static uint32_t g_cur_color = 0xFFFFFFFFu; /* 0xAABBGGRR */
+/* Current GX vertex / material / lighting state. One struct, so the decoder reaches all of it from one register. */
+static struct alignas(64) {
+    float    vtx[4];              /* current position; w is unused */
+    float    s, t;                /* current texcoord (texels) */
+    uint32_t color;               /* 0xAABBGGRR; the alpha is replaced by the polygon's when drawing */
+    float    small_w;             /* smallest w that may be divided by */
+    float    min_z, max_z;
+    float    raw_s, raw_t;        /* texcoord as sent; differs from s, t with normal-based texgen */
+    float    normal_to_light[4];  /* light 0 seen from object space: dot(normal, this) = cosine */
+    float    color_base[4];       /* emission + ambient * light 0, alpha 1 */
+    float    color_slope[4];      /* diffuse * light 0, alpha 0 */
+    uint32_t tex_param;
+    uint32_t poly_attr_cur;
+    Ds3dDraw* draw;               /* open primitive, or NULL: vertices are ignored */
+    Ds3dVert* next_vert;
+    Ds3dVert* end_vert;
+    uint32_t out_and;             /* clip flags shared by every vertex of the primitive */
+    int32_t  min_w, max_w;        /* w range of the scene, as float bits (positive floats order like ints) */
+    int      clip_dirty;
+    int      light_dirty;
+} G;
 
 static uint32_t g_poly_attr_next = 0x001F00C0u; /* alpha=31, cull=NONE */
-static uint32_t g_poly_attr_cur  = 0x001F00C0u;
-static uint32_t g_tex_param = 0;
 static uint32_t g_pltt_base = 0;
 static uint8_t  g_vp_x0 = 0, g_vp_y0 = 0, g_vp_x1 = 255, g_vp_y1 = 191;
 
@@ -52,9 +65,6 @@ static float g_mat_spec[3] = { 0.0f, 0.0f, 0.0f };
 static float g_mat_emi[3]  = { 0.0f, 0.0f, 0.0f };
 static float g_light_dir[4][3];
 static float g_light_col[4][3];
-
-static int g_in_prim = 0;
-static int g_cur_draw_idx = -1;
 
 /* Packed GXFIFO command state machine */
 static uint32_t g_fifo_cmds = 0;
@@ -70,18 +80,16 @@ static void mat_ident(Mat4* m)
     m->m[0] = m->m[5] = m->m[10] = m->m[15] = 1.0f;
 }
 
+/* out = a * b. VFPU registers: M000-M200 belong to these helpers, M500-M700 to gx_run. */
 static void mat_mul(Mat4* out, const Mat4* a, const Mat4* b)
 {
-    Mat4 r;
-    for (int row = 0; row < 4; row++) {
-        float a0 = a->m[row * 4 + 0], a1 = a->m[row * 4 + 1];
-        float a2 = a->m[row * 4 + 2], a3 = a->m[row * 4 + 3];
-        r.m[row * 4 + 0] = a0 * b->m[0] + a1 * b->m[4] + a2 * b->m[8]  + a3 * b->m[12];
-        r.m[row * 4 + 1] = a0 * b->m[1] + a1 * b->m[5] + a2 * b->m[9]  + a3 * b->m[13];
-        r.m[row * 4 + 2] = a0 * b->m[2] + a1 * b->m[6] + a2 * b->m[10] + a3 * b->m[14];
-        r.m[row * 4 + 3] = a0 * b->m[3] + a1 * b->m[7] + a2 * b->m[11] + a3 * b->m[15];
-    }
-    *out = r;
+    __asm__ volatile(
+        "lv.q C000,  0(%2)\n lv.q C010, 16(%2)\n lv.q C020, 32(%2)\n lv.q C030, 48(%2)\n"
+        "lv.q C100,  0(%1)\n lv.q C110, 16(%1)\n lv.q C120, 32(%1)\n lv.q C130, 48(%1)\n"
+        "vtfm4.q C200, E000, C100\n vtfm4.q C210, E000, C110\n"
+        "vtfm4.q C220, E000, C120\n vtfm4.q C230, E000, C130\n"
+        "sv.q C200,  0(%0)\n sv.q C210, 16(%0)\n sv.q C220, 32(%0)\n sv.q C230, 48(%0)\n"
+        : : "r"(out->m), "r"(a->m), "r"(b->m) : "memory");
 }
 
 /* In-place fast left-multipliers for DS row-vector transforms (out = M * out) */
@@ -102,50 +110,44 @@ static inline void mat_trans_left(Mat4* out, float tx, float ty, float tz)
     m[15] += tx * m[3] + ty * m[7] + tz * m[11];
 }
 
+/* out = (4x3 fixed-point matrix p) * out */
 static void mat_mul_4x3_left(Mat4* out, const uint32_t* p)
 {
-    const float* b = out->m;
-    Mat4 r;
-    for (int row = 0; row < 3; row++) {
-        float a0 = (float)(int32_t)p[row * 3 + 0] * FX_TO_F;
-        float a1 = (float)(int32_t)p[row * 3 + 1] * FX_TO_F;
-        float a2 = (float)(int32_t)p[row * 3 + 2] * FX_TO_F;
-        r.m[row * 4 + 0] = a0 * b[0] + a1 * b[4] + a2 * b[8];
-        r.m[row * 4 + 1] = a0 * b[1] + a1 * b[5] + a2 * b[9];
-        r.m[row * 4 + 2] = a0 * b[2] + a1 * b[6] + a2 * b[10];
-        r.m[row * 4 + 3] = a0 * b[3] + a1 * b[7] + a2 * b[11];
-    }
-    float t0 = (float)(int32_t)p[9]  * FX_TO_F;
-    float t1 = (float)(int32_t)p[10] * FX_TO_F;
-    float t2 = (float)(int32_t)p[11] * FX_TO_F;
-    r.m[12] = t0 * b[0] + t1 * b[4] + t2 * b[8]  + b[12];
-    r.m[13] = t0 * b[1] + t1 * b[5] + t2 * b[9]  + b[13];
-    r.m[14] = t0 * b[2] + t1 * b[6] + t2 * b[10] + b[14];
-    r.m[15] = t0 * b[3] + t1 * b[7] + t2 * b[11] + b[15];
-    *out = r;
+    __asm__ volatile(
+        "lv.q C000,  0(%0)\n lv.q C010, 16(%0)\n lv.q C020, 32(%0)\n lv.q C030, 48(%0)\n"
+        "lv.s S100,  0(%1)\n lv.s S101,  4(%1)\n lv.s S102,  8(%1)\n"
+        "lv.s S110, 12(%1)\n lv.s S111, 16(%1)\n lv.s S112, 20(%1)\n"
+        "lv.s S120, 24(%1)\n lv.s S121, 28(%1)\n lv.s S122, 32(%1)\n"
+        "lv.s S130, 36(%1)\n lv.s S131, 40(%1)\n lv.s S132, 44(%1)\n"
+        "vi2f.t C100, C100, 12\n vi2f.t C110, C110, 12\n vi2f.t C120, C120, 12\n vi2f.t C130, C130, 12\n"
+        "vzero.s S103\n vzero.s S113\n vzero.s S123\n vone.s S133\n"
+        "vtfm4.q C200, E000, C100\n vtfm4.q C210, E000, C110\n"
+        "vtfm4.q C220, E000, C120\n vtfm4.q C230, E000, C130\n"
+        "sv.q C200,  0(%0)\n sv.q C210, 16(%0)\n sv.q C220, 32(%0)\n sv.q C230, 48(%0)\n"
+        : : "r"(out->m), "r"(p) : "memory");
 }
 
+/* out = (3x3 fixed-point matrix p) * out; the translation row stays */
 static void mat_mul_3x3_left(Mat4* out, const uint32_t* p)
 {
-    const float* b = out->m;
-    float r[12];
-    for (int row = 0; row < 3; row++) {
-        float a0 = (float)(int32_t)p[row * 3 + 0] * FX_TO_F;
-        float a1 = (float)(int32_t)p[row * 3 + 1] * FX_TO_F;
-        float a2 = (float)(int32_t)p[row * 3 + 2] * FX_TO_F;
-        r[row * 4 + 0] = a0 * b[0] + a1 * b[4] + a2 * b[8];
-        r[row * 4 + 1] = a0 * b[1] + a1 * b[5] + a2 * b[9];
-        r[row * 4 + 2] = a0 * b[2] + a1 * b[6] + a2 * b[10];
-        r[row * 4 + 3] = a0 * b[3] + a1 * b[7] + a2 * b[11];
-    }
-    memcpy(out->m, r, sizeof(r));
+    __asm__ volatile(
+        "lv.q C000,  0(%0)\n lv.q C010, 16(%0)\n lv.q C020, 32(%0)\n"
+        "vzero.q C030\n"
+        "lv.s S100,  0(%1)\n lv.s S101,  4(%1)\n lv.s S102,  8(%1)\n"
+        "lv.s S110, 12(%1)\n lv.s S111, 16(%1)\n lv.s S112, 20(%1)\n"
+        "lv.s S120, 24(%1)\n lv.s S121, 28(%1)\n lv.s S122, 32(%1)\n"
+        "vi2f.t C100, C100, 12\n vi2f.t C110, C110, 12\n vi2f.t C120, C120, 12\n"
+        "vzero.s S103\n vzero.s S113\n vzero.s S123\n"
+        "vtfm4.q C200, E000, C100\n vtfm4.q C210, E000, C110\n vtfm4.q C220, E000, C120\n"
+        "sv.q C200,  0(%0)\n sv.q C210, 16(%0)\n sv.q C220, 32(%0)\n"
+        : : "r"(out->m), "r"(p) : "memory");
 }
 
 static inline void update_clip(void)
 {
-    if (g_clip_dirty) {
+    if (G.clip_dirty) {
         mat_mul(&g_clip_mtx, &g_pos_mtx, &g_proj_mtx);
-        g_clip_dirty = 0;
+        G.clip_dirty = 0;
     }
 }
 
@@ -170,98 +172,64 @@ static inline float s10_to_f(uint32_t raw)
     return (float)s * (1.0f / 512.0f);
 }
 
-static void emit_vertex(void)
+/* Folds light 0 and the material into three vectors, so that a normal costs one dot product. */
+static void update_light(void)
 {
-    if (!g_in_prim || g_cur_draw_idx < 0)
-        return;
+    const float* vm = g_vec_mtx.m;
+    const float* l = g_light_dir[0];
+    for (int i = 0; i < 3; i++) {
+        G.normal_to_light[i] = -(vm[i * 4 + 0] * l[0] + vm[i * 4 + 1] * l[1] + vm[i * 4 + 2] * l[2]);
+        G.color_base[i]  = g_mat_emi[i] + g_mat_amb[i] * g_light_col[0][i];
+        G.color_slope[i] = g_mat_diff[i] * g_light_col[0][i];
+    }
+    G.color_base[3] = 1.0f;
+    G.color_slope[3] = 0.0f;
+    G.light_dirty = 0;
+}
+
+static void close_draw(void)
+{
+    if (G.draw) {
+        const Ds3dScene* sc = &g_scenes[g_build_idx];
+        G.draw->num_verts = (uint16_t)((uint32_t)(G.next_vert - sc->verts) - G.draw->first_vert);
+        G.draw->invisible = (uint8_t)(G.out_and != 0);
+        G.draw = NULL;
+    }
+}
+
+static void open_scene(void)
+{
     Ds3dScene* sc = &g_scenes[g_build_idx];
-    if (sc->num_verts >= DS3D_MAX_VERTS)
-        return;
-    update_clip();
-
-    float x = g_cur_vx, y = g_cur_vy, z = g_cur_vz;
-    const float* m = g_clip_mtx.m;
-    Ds3dVert* v = &sc->verts[sc->num_verts++];
-    v->x = x * m[0] + y * m[4] + z * m[8]  + m[12];
-    v->y = x * m[1] + y * m[5] + z * m[9]  + m[13];
-    v->z = x * m[2] + y * m[6] + z * m[10] + m[14];
-    v->w = x * m[3] + y * m[7] + z * m[11] + m[15];
-
-    uint32_t texgen = g_tex_param >> 30;
-    if (texgen == 1) {
-        /* DS TexCoord transform: [S_px, T_px, 1/16, 1/16] * texMtx (NNS_G3d pre-shifts trans by << 4) */
-        const float* tm = g_tex_mtx.m;
-        v->u = g_cur_raw_s * tm[0] + g_cur_raw_t * tm[4] + (tm[8]  + tm[12]) * (1.0f / 16.0f);
-        v->v = g_cur_raw_s * tm[1] + g_cur_raw_t * tm[5] + (tm[9]  + tm[13]) * (1.0f / 16.0f);
-    } else if (texgen == 3) {
-        const float* tm = g_tex_mtx.m;
-        v->u = x * tm[0] + y * tm[4] + z * tm[8]  + g_cur_raw_s;
-        v->v = x * tm[1] + y * tm[5] + z * tm[9]  + g_cur_raw_t;
-    } else {
-        v->u = g_cur_s;
-        v->v = g_cur_t;
-    }
-
-    uint32_t alpha5 = (g_poly_attr_cur >> 16) & 0x1Fu;
-    uint8_t a8 = (alpha5 == 0) ? 255 : (uint8_t)((alpha5 << 3) | (alpha5 >> 2));
-    v->color = (g_cur_color & 0x00FFFFFFu) | ((uint32_t)a8 << 24);
-
-    sc->draws[g_cur_draw_idx].num_verts++;
+    sc->num_verts = 0;
+    sc->num_draws = 0;
+    sc->valid = 0;
+    G.draw = NULL;
+    G.next_vert = sc->verts;
+    G.end_vert = sc->verts + DS3D_MAX_VERTS;
+    G.min_w = 0x7F7FFFFF;
+    G.max_w = 0;
+    G.min_z = 1e30f;
+    G.max_z = -1e30f;
 }
 
-static int cmd_param_count(uint8_t cmd)
-{
-    switch (cmd) {
-    case 0x00: return 0;  /* NOP */
-    case 0x0E: return 2;  /* Replumbed PC_model tag (ignored on PSP GE) */
-    case 0x0F: return 2;  /* Replumbed PC_owner tag (ignored on PSP GE) */
-    case 0x10: return 1;  /* MTX_MODE */
-    case 0x11: return 0;  /* MTX_PUSH */
-    case 0x12: return 1;  /* MTX_POP */
-    case 0x13: return 1;  /* MTX_STORE */
-    case 0x14: return 1;  /* MTX_RESTORE */
-    case 0x15: return 0;  /* MTX_IDENTITY */
-    case 0x16: return 16; /* MTX_LOAD_4x4 */
-    case 0x17: return 12; /* MTX_LOAD_4x3 */
-    case 0x18: return 16; /* MTX_MULT_4x4 */
-    case 0x19: return 12; /* MTX_MULT_4x3 */
-    case 0x1A: return 9;  /* MTX_MULT_3x3 */
-    case 0x1B: return 3;  /* MTX_SCALE */
-    case 0x1C: return 3;  /* MTX_TRANS */
-    case 0x20: return 1;  /* COLOR */
-    case 0x21: return 1;  /* NORMAL */
-    case 0x22: return 1;  /* TEXCOORD */
-    case 0x23: return 2;  /* VTX_16 */
-    case 0x24: return 1;  /* VTX_10 */
-    case 0x25: return 1;  /* VTX_XY */
-    case 0x26: return 1;  /* VTX_XZ */
-    case 0x27: return 1;  /* VTX_YZ */
-    case 0x28: return 1;  /* VTX_DIFF */
-    case 0x29: return 1;  /* POLYGON_ATTR */
-    case 0x2A: return 1;  /* TEXIMAGE_PARAM */
-    case 0x2B: return 1;  /* PLTT_BASE */
-    case 0x30: return 1;  /* DIF_AMB */
-    case 0x31: return 1;  /* SPE_EMI */
-    case 0x32: return 1;  /* LIGHT_VECTOR */
-    case 0x33: return 1;  /* LIGHT_COLOR */
-    case 0x34: return 32; /* SHININESS */
-    case 0x40: return 1;  /* BEGIN_VTXS */
-    case 0x41: return 0;  /* END_VTXS */
-    case 0x50: return 1;  /* SWAP_BUFFERS */
-    case 0x60: return 1;  /* VIEWPORT */
-    case 0x70: return 3;  /* BOX_TEST */
-    case 0x71: return 2;  /* POS_TEST */
-    case 0x72: return 1;  /* VEC_TEST */
-    default:   return 0;
-    }
-}
+/* Parameter words of every GX command (0 for unused codes and NOP). */
+static const uint8_t k_params[256] = {
+    /* 00 */ 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,2,2,      /* 0E/0F: Replumbed PC_model / PC_owner tags, ignored */
+    /* 10 */ 1,0,1,1, 1,0,16,12, 16,12,9,3, 3,0,0,0,  /* matrices */
+    /* 20 */ 1,1,1,2, 1,1,1,1, 1,1,1,1, 0,0,0,0,      /* COLOR NORMAL TEXCOORD VTX_* POLYGON_ATTR TEXIMAGE PLTT */
+    /* 30 */ 1,1,1,1, 32,0,0,0, 0,0,0,0, 0,0,0,0,     /* materials, lights, SHININESS */
+    /* 40 */ 1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,      /* BEGIN_VTXS END_VTXS */
+    /* 50 */ 1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,      /* SWAP_BUFFERS */
+    /* 60 */ 1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,      /* VIEWPORT */
+    /* 70 */ 3,2,1,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,      /* tests */
+};
 
 static void apply_mtx_load(const Mat4* m)
 {
     switch (g_mtx_mode) {
-    case 0: g_proj_mtx = *m; g_clip_dirty = 1; break;
-    case 1: g_pos_mtx = *m; g_clip_dirty = 1; break;
-    case 2: g_pos_mtx = *m; g_vec_mtx = *m; g_clip_dirty = 1; break;
+    case 0: g_proj_mtx = *m; G.clip_dirty = 1; break;
+    case 1: g_pos_mtx = *m; G.clip_dirty = 1; break;
+    case 2: g_pos_mtx = *m; g_vec_mtx = *m; G.clip_dirty = 1; break;
     case 3: g_tex_mtx = *m; break;
     }
 }
@@ -269,15 +237,18 @@ static void apply_mtx_load(const Mat4* m)
 static void apply_mtx_mul(const Mat4* m)
 {
     switch (g_mtx_mode) {
-    case 0: mat_mul(&g_proj_mtx, m, &g_proj_mtx); g_clip_dirty = 1; break;
-    case 1: mat_mul(&g_pos_mtx, m, &g_pos_mtx); g_clip_dirty = 1; break;
-    case 2: mat_mul(&g_pos_mtx, m, &g_pos_mtx); mat_mul(&g_vec_mtx, m, &g_vec_mtx); g_clip_dirty = 1; break;
+    case 0: mat_mul(&g_proj_mtx, m, &g_proj_mtx); G.clip_dirty = 1; break;
+    case 1: mat_mul(&g_pos_mtx, m, &g_pos_mtx); G.clip_dirty = 1; break;
+    case 2: mat_mul(&g_pos_mtx, m, &g_pos_mtx); mat_mul(&g_vec_mtx, m, &g_vec_mtx); G.clip_dirty = 1; break;
     case 3: mat_mul(&g_tex_mtx, m, &g_tex_mtx); break;
     }
 }
 
-static void exec_cmd(uint8_t cmd, const uint32_t* p)
+/* Every command except the per-vertex ones, which gx_run handles itself. */
+static __attribute__((noinline)) void exec_cmd(uint8_t cmd, const uint32_t* p)
 {
+    if (cmd != 0x21)
+        G.light_dirty = 1;
     switch (cmd) {
     case 0x00:
     case 0x0E:
@@ -300,7 +271,7 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     case 0x12: /* MTX_POP */
         if (g_mtx_mode == 0) {
             if (g_proj_sp > 0) g_proj_mtx = g_proj_stack[--g_proj_sp];
-            g_clip_dirty = 1;
+            G.clip_dirty = 1;
         } else if (g_mtx_mode == 1 || g_mtx_mode == 2) {
             int n = (int)((int32_t)(p[0] << 26) >> 26);
             g_pv_sp -= n;
@@ -308,7 +279,7 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
             if (g_pv_sp > 31) g_pv_sp = 31;
             g_pos_mtx = g_pos_stack[g_pv_sp];
             g_vec_mtx = g_vec_stack[g_pv_sp];
-            g_clip_dirty = 1;
+            G.clip_dirty = 1;
         }
         break;
     case 0x13: /* MTX_STORE */
@@ -323,31 +294,31 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     case 0x14: /* MTX_RESTORE */
         if (g_mtx_mode == 0) {
             g_proj_mtx = g_proj_stack[0];
-            g_clip_dirty = 1;
+            G.clip_dirty = 1;
         } else if (g_mtx_mode == 1 || g_mtx_mode == 2) {
             int idx = (int)(p[0] & 31u);
             g_pos_mtx = g_pos_stack[idx];
             g_vec_mtx = g_vec_stack[idx];
-            g_clip_dirty = 1;
+            G.clip_dirty = 1;
         }
         break;
     case 0x15: /* MTX_IDENTITY */
     {
-        Mat4 id; mat_ident(&id);
+        static Mat4 id; mat_ident(&id);
         apply_mtx_load(&id);
         break;
     }
     case 0x16: /* MTX_LOAD_4x4 */
     case 0x18: /* MTX_MULT_4x4 */
     {
-        Mat4 m;
+        static Mat4 m;
         for (int i = 0; i < 16; i++) m.m[i] = (float)(int32_t)p[i] * FX_TO_F;
         if (cmd == 0x16) apply_mtx_load(&m); else apply_mtx_mul(&m);
         break;
     }
     case 0x17: /* MTX_LOAD_4x3 */
     {
-        Mat4 m; mat_ident(&m);
+        static Mat4 m; mat_ident(&m);
         for (int r = 0; r < 4; r++) {
             m.m[r * 4 + 0] = (float)(int32_t)p[r * 3 + 0] * FX_TO_F;
             m.m[r * 4 + 1] = (float)(int32_t)p[r * 3 + 1] * FX_TO_F;
@@ -359,9 +330,9 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     case 0x19: /* MTX_MULT_4x3 */
     {
         switch (g_mtx_mode) {
-        case 0: mat_mul_4x3_left(&g_proj_mtx, p); g_clip_dirty = 1; break;
-        case 1: mat_mul_4x3_left(&g_pos_mtx, p);  g_clip_dirty = 1; break;
-        case 2: mat_mul_4x3_left(&g_pos_mtx, p); mat_mul_4x3_left(&g_vec_mtx, p); g_clip_dirty = 1; break;
+        case 0: mat_mul_4x3_left(&g_proj_mtx, p); G.clip_dirty = 1; break;
+        case 1: mat_mul_4x3_left(&g_pos_mtx, p);  G.clip_dirty = 1; break;
+        case 2: mat_mul_4x3_left(&g_pos_mtx, p); mat_mul_4x3_left(&g_vec_mtx, p); G.clip_dirty = 1; break;
         case 3: mat_mul_4x3_left(&g_tex_mtx, p); break;
         }
         break;
@@ -369,9 +340,9 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     case 0x1A: /* MTX_MULT_3x3 */
     {
         switch (g_mtx_mode) {
-        case 0: mat_mul_3x3_left(&g_proj_mtx, p); g_clip_dirty = 1; break;
-        case 1: mat_mul_3x3_left(&g_pos_mtx, p);  g_clip_dirty = 1; break;
-        case 2: mat_mul_3x3_left(&g_pos_mtx, p); mat_mul_3x3_left(&g_vec_mtx, p); g_clip_dirty = 1; break;
+        case 0: mat_mul_3x3_left(&g_proj_mtx, p); G.clip_dirty = 1; break;
+        case 1: mat_mul_3x3_left(&g_pos_mtx, p);  G.clip_dirty = 1; break;
+        case 2: mat_mul_3x3_left(&g_pos_mtx, p); mat_mul_3x3_left(&g_vec_mtx, p); G.clip_dirty = 1; break;
         case 3: mat_mul_3x3_left(&g_tex_mtx, p); break;
         }
         break;
@@ -383,9 +354,9 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
         float sz = (float)(int32_t)p[2] * FX_TO_F;
         /* DS MTX_SCALE in mode 2 does NOT scale vector matrix! */
         switch (g_mtx_mode) {
-        case 0: mat_scale_left(&g_proj_mtx, sx, sy, sz); g_clip_dirty = 1; break;
+        case 0: mat_scale_left(&g_proj_mtx, sx, sy, sz); G.clip_dirty = 1; break;
         case 1:
-        case 2: mat_scale_left(&g_pos_mtx, sx, sy, sz);  g_clip_dirty = 1; break;
+        case 2: mat_scale_left(&g_pos_mtx, sx, sy, sz);  G.clip_dirty = 1; break;
         case 3: mat_scale_left(&g_tex_mtx, sx, sy, sz); break;
         }
         break;
@@ -396,17 +367,17 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
         float ty = (float)(int32_t)p[1] * FX_TO_F;
         float tz = (float)(int32_t)p[2] * FX_TO_F;
         switch (g_mtx_mode) {
-        case 0: mat_trans_left(&g_proj_mtx, tx, ty, tz); g_clip_dirty = 1; break;
-        case 1: mat_trans_left(&g_pos_mtx, tx, ty, tz);  g_clip_dirty = 1; break;
-        case 2: mat_trans_left(&g_pos_mtx, tx, ty, tz); mat_trans_left(&g_vec_mtx, tx, ty, tz); g_clip_dirty = 1; break;
+        case 0: mat_trans_left(&g_proj_mtx, tx, ty, tz); G.clip_dirty = 1; break;
+        case 1: mat_trans_left(&g_pos_mtx, tx, ty, tz);  G.clip_dirty = 1; break;
+        case 2: mat_trans_left(&g_pos_mtx, tx, ty, tz); mat_trans_left(&g_vec_mtx, tx, ty, tz); G.clip_dirty = 1; break;
         case 3: mat_trans_left(&g_tex_mtx, tx, ty, tz); break;
         }
         break;
     }
     case 0x20: /* COLOR */
-        g_cur_color = rgb555_to_abgr((uint16_t)p[0], 255);
+        G.color = rgb555_to_abgr((uint16_t)p[0], 255);
         break;
-    case 0x21: /* NORMAL -> compute DS directional lighting into g_cur_color */
+    case 0x21: /* NORMAL -> compute DS directional lighting into G.color */
     {
         float nx = s10_to_f(p[0]);
         float ny = s10_to_f(p[0] >> 10);
@@ -416,15 +387,15 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
         float ty = nx * vm[1] + ny * vm[5] + nz * vm[9];
         float tz = nx * vm[2] + ny * vm[6] + nz * vm[10];
 
-        if ((g_tex_param >> 30) == 2) {
+        if ((G.tex_param >> 30) == 2) {
             /* Environment mapping (texgen normal) */
             const float* tm = g_tex_mtx.m;
-            g_cur_s = tx * tm[0] + ty * tm[4] + tz * tm[8]  + g_cur_raw_s;
-            g_cur_t = tx * tm[1] + ty * tm[5] + tz * tm[9]  + g_cur_raw_t;
+            G.s = tx * tm[0] + ty * tm[4] + tz * tm[8]  + G.raw_s;
+            G.t = tx * tm[1] + ty * tm[5] + tz * tm[9]  + G.raw_t;
         }
 
         float cr = g_mat_emi[0], cg = g_mat_emi[1], cb = g_mat_emi[2];
-        uint32_t lmask = g_poly_attr_cur & 0xFu;
+        uint32_t lmask = G.poly_attr_cur & 0xFu;
         if (lmask == 1u) {
             /* Fast path: 99% of NSMB models use only Light 0 */
             float dot = -(tx * g_light_dir[0][0] + ty * g_light_dir[0][1] + tz * g_light_dir[0][2]);
@@ -448,53 +419,14 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
         uint32_t r8 = (uint32_t)(cr * 255.0f);
         uint32_t g8 = (uint32_t)(cg * 255.0f);
         uint32_t b8 = (uint32_t)(cb * 255.0f);
-        g_cur_color = 0xFF000000u | (b8 << 16) | (g8 << 8) | r8;
+        G.color = 0xFF000000u | (b8 << 16) | (g8 << 8) | r8;
         break;
     }
-    case 0x22: /* TEXCOORD */
-        g_cur_raw_s = (float)(int16_t)(p[0] & 0xFFFFu) * (1.0f / 16.0f);
-        g_cur_raw_t = (float)(int16_t)(p[0] >> 16) * (1.0f / 16.0f);
-        g_cur_s = g_cur_raw_s;
-        g_cur_t = g_cur_raw_t;
-        break;
-    case 0x23: /* VTX_16 */
-        g_cur_vx = (float)(int16_t)(p[0] & 0xFFFFu) * FX_TO_F;
-        g_cur_vy = (float)(int16_t)(p[0] >> 16) * FX_TO_F;
-        g_cur_vz = (float)(int16_t)(p[1] & 0xFFFFu) * FX_TO_F;
-        emit_vertex();
-        break;
-    case 0x24: /* VTX_10 */
-        g_cur_vx = (float)((int32_t)(p[0] << 22) >> 22) * (1.0f / 64.0f);
-        g_cur_vy = (float)((int32_t)(p[0] << 12) >> 22) * (1.0f / 64.0f);
-        g_cur_vz = (float)((int32_t)(p[0] << 2)  >> 22) * (1.0f / 64.0f);
-        emit_vertex();
-        break;
-    case 0x25: /* VTX_XY */
-        g_cur_vx = (float)(int16_t)(p[0] & 0xFFFFu) * FX_TO_F;
-        g_cur_vy = (float)(int16_t)(p[0] >> 16) * FX_TO_F;
-        emit_vertex();
-        break;
-    case 0x26: /* VTX_XZ */
-        g_cur_vx = (float)(int16_t)(p[0] & 0xFFFFu) * FX_TO_F;
-        g_cur_vz = (float)(int16_t)(p[0] >> 16) * FX_TO_F;
-        emit_vertex();
-        break;
-    case 0x27: /* VTX_YZ */
-        g_cur_vy = (float)(int16_t)(p[0] & 0xFFFFu) * FX_TO_F;
-        g_cur_vz = (float)(int16_t)(p[0] >> 16) * FX_TO_F;
-        emit_vertex();
-        break;
-    case 0x28: /* VTX_DIFF */
-        g_cur_vx += (float)((int32_t)(p[0] << 22) >> 22) * FX_TO_F;
-        g_cur_vy += (float)((int32_t)(p[0] << 12) >> 22) * FX_TO_F;
-        g_cur_vz += (float)((int32_t)(p[0] << 2)  >> 22) * FX_TO_F;
-        emit_vertex();
-        break;
     case 0x29: /* POLYGON_ATTR */
         g_poly_attr_next = p[0];
         break;
     case 0x2A: /* TEXIMAGE_PARAM */
-        g_tex_param = p[0];
+        G.tex_param = p[0];
         break;
     case 0x2B: /* PLTT_BASE */
         g_pltt_base = p[0];
@@ -503,7 +435,7 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
         rgb555_to_f3((uint16_t)(p[0] & 0x7FFFu), g_mat_diff);
         rgb555_to_f3((uint16_t)((p[0] >> 16) & 0x7FFFu), g_mat_amb);
         if (p[0] & 0x8000u)
-            g_cur_color = rgb555_to_abgr((uint16_t)(p[0] & 0x7FFFu), 255);
+            G.color = rgb555_to_abgr((uint16_t)(p[0] & 0x7FFFu), 255);
         break;
     case 0x31: /* SPE_EMI */
         rgb555_to_f3((uint16_t)(p[0] & 0x7FFFu), g_mat_spec);
@@ -529,38 +461,6 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     }
     case 0x34: /* SHININESS */
         break;
-    case 0x40: /* BEGIN_VTXS */
-    {
-        g_poly_attr_cur = g_poly_attr_next;
-        g_in_prim = 1;
-        Ds3dScene* sc = &g_scenes[g_build_idx];
-        if (sc->num_draws < DS3D_MAX_DRAWS) {
-            g_cur_draw_idx = (int)sc->num_draws++;
-            Ds3dDraw* d = &sc->draws[g_cur_draw_idx];
-            d->first_vert = sc->num_verts;
-            d->num_verts = 0;
-            d->prim_type = (uint8_t)(p[0] & 3u);
-            d->cull_mode = (uint8_t)((g_poly_attr_cur >> 6) & 3u);
-            d->tex_param = g_tex_param;
-            d->pltt_base = g_pltt_base;
-            d->poly_attr = g_poly_attr_cur;
-            d->vp_x0 = g_vp_x0; d->vp_y0 = g_vp_y0;
-            d->vp_x1 = g_vp_x1; d->vp_y1 = g_vp_y1;
-            uint32_t alpha5 = (g_poly_attr_cur >> 16) & 0x1Fu;
-            uint32_t texfmt = (g_tex_param >> 26) & 7u;
-            d->is_translucent = (uint8_t)((alpha5 > 0 && alpha5 < 31) || texfmt == 1 || texfmt == 6);
-            d->depth_equal = (uint8_t)((g_poly_attr_cur & GX_POLYGON_ATTR_MISC_DEPTHTEST_DECAL) != 0);
-            d->xlu_depth_write = (uint8_t)((g_poly_attr_cur & GX_POLYGON_ATTR_MISC_XLU_DEPTH_UPDATE) != 0);
-            d->pad = 0;
-        } else {
-            g_cur_draw_idx = -1;
-        }
-        break;
-    }
-    case 0x41: /* END_VTXS */
-        g_in_prim = 0;
-        g_cur_draw_idx = -1;
-        break;
     case 0x50: /* SWAP_BUFFERS */
         psp_gx3d_swap_buffers(p[0] & 1u, (p[0] >> 1) & 1u);
         break;
@@ -575,15 +475,291 @@ static void exec_cmd(uint8_t cmd, const uint32_t* p)
     }
 }
 
+static void begin_vtxs(uint32_t prim)
+{
+    close_draw();
+    G.poly_attr_cur = g_poly_attr_next;
+    uint32_t alpha5 = (G.poly_attr_cur >> 16) & 0x1Fu;
+    Ds3dScene* sc = &g_scenes[g_build_idx];
+    if (sc->num_draws >= DS3D_MAX_DRAWS)
+        return;
+    Ds3dDraw* d = &sc->draws[sc->num_draws++];
+    d->first_vert = (uint32_t)(G.next_vert - sc->verts);
+    d->num_verts = 0;
+    d->prim_type = (uint8_t)(prim & 3u);
+    d->cull_mode = (uint8_t)((G.poly_attr_cur >> 6) & 3u);
+    d->tex_param = G.tex_param;
+    d->pltt_base = g_pltt_base;
+    d->poly_attr = G.poly_attr_cur;
+    d->vp_x0 = g_vp_x0; d->vp_y0 = g_vp_y0;
+    d->vp_x1 = g_vp_x1; d->vp_y1 = g_vp_y1;
+    uint32_t texfmt = (G.tex_param >> 26) & 7u;
+    d->is_translucent = (uint8_t)((alpha5 > 0 && alpha5 < 31) || texfmt == 1 || texfmt == 6);
+    d->depth_equal = (uint8_t)((G.poly_attr_cur & GX_POLYGON_ATTR_MISC_DEPTHTEST_DECAL) != 0);
+    d->xlu_depth_write = (uint8_t)((G.poly_attr_cur & GX_POLYGON_ATTR_MISC_XLU_DEPTH_UPDATE) != 0);
+    d->invisible = 0;
+    G.draw = d;
+    G.out_and = ~0u;
+}
+
+/* Texture coordinates made from the matrix (texgen 1: from the texcoord, 3: from the position). */
+static __attribute__((noinline)) void texgen_vertex(Ds3dVert* v)
+{
+    const float* tm = g_tex_mtx.m;
+    if ((G.tex_param >> 30) == 1) {
+        /* DS TexCoord transform: [S_px, T_px, 1/16, 1/16] * texMtx (NNS_G3d pre-shifts trans by << 4) */
+        v->u = G.raw_s * tm[0] + G.raw_t * tm[4] + (tm[8]  + tm[12]) * (1.0f / 16.0f);
+        v->v = G.raw_s * tm[1] + G.raw_t * tm[5] + (tm[9]  + tm[13]) * (1.0f / 16.0f);
+    } else {
+        float x = G.vtx[0], y = G.vtx[1], z = G.vtx[2];
+        v->u = x * tm[0] + y * tm[4] + z * tm[8]  + G.raw_s;
+        v->v = x * tm[1] + y * tm[5] + z * tm[9]  + G.raw_t;
+    }
+}
+
+/* Runs packed commands until the words run out; a command cut off by the end is kept for the next call.
+ * This is where most of the 3D time goes, so the per-vertex commands are inline, keep their state in registers and
+ * do their maths on the VFPU without moving results back to the CPU (each move waits for the whole pipeline):
+ *   M700 clip matrix | C500/C510/C520 light vectors | C530 = s, t, packed color, smallest w
+ *   C600 position    | C610-C631 scratch            | S632/S633 z range
+ * exec_cmd works on G instead: SAVE before it, LOAD after it. It only touches M000-M200. */
+static __attribute__((noinline)) void gx_run(uint32_t cmds, const uint32_t* p, const uint32_t* end)
+{
+    static const void* go[256];
+    if (!go[0]) {
+        for (int i = 0; i < 256; i++) go[i] = &&cold;
+        go[0x00] = &&nop;
+        go[0x21] = &&normal;
+        go[0x22] = &&texcoord;
+        go[0x23] = &&vtx_16;
+        go[0x24] = &&vtx_10;
+        go[0x25] = &&vtx_xy;
+        go[0x26] = &&vtx_xz;
+        go[0x27] = &&vtx_yz;
+        go[0x28] = &&vtx_diff;
+        go[0x40] = &&begin;
+        go[0x41] = &&end_vtxs;
+    }
+
+    uint32_t c;
+    int clip_loaded = 0, light_loaded = 0, new_st = 0;
+    Ds3dVert *v, *last;  /* next vertex; v == last: no room or no open primitive */
+    uint32_t out_and;
+    int32_t min_w, max_w;
+
+#define LOAD_DRAW() do { v = G.next_vert; last = G.draw ? G.end_vert : v; out_and = G.out_and; } while (0)
+#define SAVE_DRAW() do { G.next_vert = v; G.out_and = out_and; } while (0)
+#define LOAD() do { \
+        LOAD_DRAW(); min_w = G.min_w; max_w = G.max_w; \
+        __asm__ volatile("lv.q C600, 0(%0)\n lv.q C530, 16(%0)\n lv.s S632, 32(%0)\n lv.s S633, 36(%0)\n" \
+                         : : "r"(&G) : "memory"); \
+    } while (0)
+#define SAVE() do { \
+        SAVE_DRAW(); G.min_w = min_w; G.max_w = max_w; \
+        __asm__ volatile("sv.q C600, 0(%0)\n sv.q C530, 16(%0)\n sv.s S632, 32(%0)\n sv.s S633, 36(%0)\n" \
+                         : : "r"(&G) : "memory"); \
+        if (new_st) { G.raw_s = G.s; G.raw_t = G.t; new_st = 0; } \
+    } while (0)
+#define NEXT() do { \
+        if (cmds == 0) goto word; \
+        c = (uint8_t)cmds; cmds >>= 8; \
+        goto *go[c]; \
+    } while (0)
+#define NEED(N) do { if (__builtin_expect(p + (N) > end, 0)) goto cut_off; } while (0)
+
+    LOAD();
+    NEXT();
+
+word:
+    if (p >= end) {
+        SAVE();
+        return;
+    }
+    cmds = *p++;
+nop:
+    NEXT();
+
+cold:
+    {
+        uint32_t need = k_params[c];
+        NEED(need);
+        SAVE();
+        exec_cmd((uint8_t)c, p);
+        LOAD();
+        p += need;
+        if (G.light_dirty) light_loaded = 0;
+    }
+    NEXT();
+
+cut_off:
+    g_fifo_cmds = cmds;
+    g_cur_cmd = (uint8_t)c;
+    g_param_need = k_params[c];
+    g_param_got = 0;
+    while (p < end) g_params[g_param_got++] = *p++;
+    SAVE();
+    return;
+
+normal:
+    NEED(1);
+    if (__builtin_expect(!light_loaded, 0)) {
+        if ((G.poly_attr_cur & 0xFu) != 1u || (G.tex_param >> 30) == 2u)
+            goto cold; /* several lights, or texture coordinates from the normal */
+        if (G.light_dirty) update_light();
+        __asm__ volatile("lv.q C500, 0(%0)\n lv.q C510, 16(%0)\n lv.q C520, 32(%0)\n" : : "r"(G.normal_to_light));
+        light_loaded = 1;
+    }
+    {
+        uint32_t n = *p++;
+        __asm__ volatile(
+            "mtv %0, S000\n mtv %1, S001\n mtv %2, S002\n"
+            "vi2f.t C000, C000, 31\n"          /* 10-bit fractions of 512 */
+            "vdot.t S010, C000, C500\n"
+            "vfim.s S011, 255\n"
+            "vsat0.s S010, S010\n"
+            "vscl.q C020, C520, S010\n"
+            "vadd.q C020, C020, C510\n"
+            "vsat0.q C020, C020\n"
+            "vscl.q C020, C020, S011\n"
+            "vf2iz.q C020, C020, 23\n"
+            "vi2uc.q S532, C020\n"
+            : : "r"(n << 22), "r"((n << 12) & 0xFFC00000u), "r"((n << 2) & 0xFFC00000u));
+    }
+    NEXT();
+
+texcoord: /* two signed 12.4 values */
+    NEED(1);
+    __asm__ volatile("lv.s S000, 0(%0)\n vs2i.s C000, S000\n vi2f.p C530, C000, 20\n" : : "r"(p), "m"(*p));
+    p++;
+    new_st = 1;
+    NEXT();
+
+vtx_16:
+    NEED(2);
+    __asm__ volatile("lv.s S600, 0(%0)\n lv.s S602, 4(%0)\n vs2i.s C600, S600\n vs2i.s C602, S602\n"
+                     "vi2f.q C600, C600, 28\n" : : "r"(p), "m"(p[0]), "m"(p[1]));
+    p += 2;
+    goto vertex;
+
+vtx_10:
+    NEED(1);
+    __asm__ volatile("mtv %0, S600\n mtv %1, S601\n mtv %2, S602\n vi2f.t C600, C600, 28\n"
+                     : : "r"(p[0] << 22), "r"((p[0] << 12) & 0xFFC00000u), "r"((p[0] << 2) & 0xFFC00000u));
+    p++;
+    goto vertex;
+
+vtx_xy:
+    NEED(1);
+    __asm__ volatile("lv.s S000, 0(%0)\n vs2i.s C000, S000\n vi2f.p C600, C000, 28\n" : : "r"(p), "m"(*p));
+    p++;
+    goto vertex;
+
+vtx_xz:
+    NEED(1);
+    __asm__ volatile("lv.s S000, 0(%0)\n vs2i.s C000, S000\n vi2f.p C000, C000, 28\n"
+                     "vmov.s S600, S000\n vmov.s S602, S001\n" : : "r"(p), "m"(*p));
+    p++;
+    goto vertex;
+
+vtx_yz:
+    NEED(1);
+    __asm__ volatile("lv.s S000, 0(%0)\n vs2i.s C000, S000\n vi2f.p C000, C000, 28\n"
+                     "vmov.s S601, S000\n vmov.s S602, S001\n" : : "r"(p), "m"(*p));
+    p++;
+    goto vertex;
+
+vtx_diff:
+    NEED(1);
+    __asm__ volatile("mtv %0, S000\n mtv %1, S001\n mtv %2, S002\n vi2f.t C000, C000, 12\n"
+                     "vadd.t C600, C600, C000\n"
+                     : : "r"((int32_t)(p[0] << 22) >> 22), "r"((int32_t)(p[0] << 12) >> 22),
+                         "r"((int32_t)(p[0] << 2) >> 22));
+    p++;
+    goto vertex;
+
+begin:
+    NEED(1);
+    SAVE_DRAW();
+    begin_vtxs(*p++);
+    LOAD_DRAW();
+    if ((G.poly_attr_cur & 0xFu) != 1u) light_loaded = 0;
+    NEXT();
+
+end_vtxs:
+    SAVE_DRAW();
+    close_draw();
+    last = v;
+    NEXT();
+
+vertex:
+    if (__builtin_expect(v == last, 0))
+        NEXT();
+    if (__builtin_expect(!clip_loaded | G.clip_dirty, 0)) {
+        update_clip();
+        __asm__ volatile("lv.q C700, 0(%0)\n lv.q C710, 16(%0)\n lv.q C720, 32(%0)\n lv.q C730, 48(%0)\n"
+                         : : "r"(g_clip_mtx.m));
+        clip_loaded = 1;
+    }
+    if (((uintptr_t)v & 63u) == 0)
+        ds_new_cache_line(v);
+    /* Clip position, and the signs of the distances to the 4 side planes, the near plane and the smallest w
+     * (vi2c packs the top byte of each float into one word). */
+    __asm__ volatile(
+        "vhtfm4.q C610, E700, C600\n"
+        "sv.s S530, 16(%0)\n"
+        "sv.s S531, 20(%0)\n"
+        "sv.s S532, 24(%0)\n"
+        "vadd.q C620, C610[w,w,w,w], C610[x,-x,y,-y]\n"
+        "vadd.s S630, S612, S613\n"
+        "vsub.s S631, S613, S533\n"
+        "sv.q C610, 0(%0)\n"
+        "vmin.s S632, S632, S612\n"
+        "vmax.s S633, S633, S612\n"
+        "vi2c.q S000, C620\n"
+        "vi2c.q S001, C630\n"
+        : : "r"(v) : "memory");
+    if (__builtin_expect(G.tex_param & 0x40000000u, 0)) {
+        SAVE();
+        texgen_vertex(v);
+    }
+    {
+        int32_t w;
+        uint32_t side, front;
+        memcpy(&w, &v->w, 4);
+        __asm__ volatile("mfv %0, S000\n mfv %1, S001\n" : "=r"(side), "=r"(front));
+        uint32_t flags = (side & 0x80808080u) | ((front & 0x8080u) >> 1);
+        v->flags = flags;
+        v++;
+        out_and &= flags;
+        if (!(flags & DS3D_FLAG_NEAR)) {
+            if (w < min_w) min_w = w;
+            if (w > max_w) max_w = w;
+        }
+    }
+    NEXT();
+#undef LOAD_DRAW
+#undef SAVE_DRAW
+#undef LOAD
+#undef SAVE
+#undef NEXT
+#undef NEED
+}
+
+/* One complete command with its parameters */
+static void gx_one(uint8_t cmd, const uint32_t* p)
+{
+    gx_run(cmd, p, p + k_params[cmd]);
+}
+
 static void drain_zero_param_cmds(void)
 {
     while (g_fifo_cmds != 0 && g_param_need == 0) {
         uint8_t c = (uint8_t)(g_fifo_cmds & 0xFFu);
         g_fifo_cmds >>= 8;
         if (c == 0) continue;
-        int need = cmd_param_count(c);
+        int need = k_params[c];
         if (need == 0) {
-            exec_cmd(c, g_params);
+            gx_one(c, g_params);
         } else {
             g_cur_cmd = c;
             g_param_need = need;
@@ -604,37 +780,27 @@ void psp_gx3d_init(void)
     mat_ident(&g_vec_mtx);
     mat_ident(&g_tex_mtx);
     mat_ident(&g_clip_mtx);
-    g_clip_dirty = 0;
+    G.clip_dirty = 0;
+    G.light_dirty = 1;
+    G.color = 0xFFFFFFFFu;
+    G.small_w = 1e-4f;
+    G.poly_attr_cur = 0x001F00C0u;
     g_proj_sp = 0;
     g_pv_sp = 0;
     g_fifo_cmds = 0;
     g_param_need = 0;
     g_param_got = 0;
-    g_in_prim = 0;
-    g_cur_draw_idx = -1;
+    open_scene();
     g_vp_x0 = 0; g_vp_y0 = 0; g_vp_x1 = 255; g_vp_y1 = 191;
 }
 
 void psp_gx_fifo_send(const uint32_t* words, uint32_t count)
 {
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t value = words[i];
-        if (g_param_need > 0) {
-            g_params[g_param_got++] = value;
-            if (g_param_got >= g_param_need) {
-                uint8_t c = g_cur_cmd;
-                g_param_need = 0;
-                g_param_got = 0;
-                exec_cmd(c, g_params);
-                drain_zero_param_cmds();
-            }
-            continue;
-        }
-        if (value == 0)
-            continue;
-        g_fifo_cmds = value;
-        drain_zero_param_cmds();
-    }
+    const uint32_t* end = words + count;
+    while (g_param_need > 0 && words < end) /* finish a command that the last call left incomplete */
+        psp_gx_fifo_write(*words++);
+    if (words < end)
+        gx_run(0, words, end);
 }
 
 void psp_gx_fifo_write(u32 value)
@@ -645,7 +811,7 @@ void psp_gx_fifo_write(u32 value)
             uint8_t c = g_cur_cmd;
             g_param_need = 0;
             g_param_got = 0;
-            exec_cmd(c, g_params);
+            gx_one(c, g_params);
             drain_zero_param_cmds();
         }
         return;
@@ -659,9 +825,9 @@ void psp_gx_fifo_write(u32 value)
 void psp_gx_cmd_write(u32 addr, u32 value)
 {
     uint8_t cmd = (uint8_t)((addr - 0x04000400u) >> 2);
-    int need = cmd_param_count(cmd);
+    int need = k_params[cmd];
     if (need == 0) {
-        exec_cmd(cmd, &value);
+        gx_one(cmd, &value);
         return;
     }
     if (g_param_need > 0 && g_cur_cmd == cmd) {
@@ -669,10 +835,10 @@ void psp_gx_cmd_write(u32 addr, u32 value)
         if (g_param_got >= g_param_need) {
             g_param_need = 0;
             g_param_got = 0;
-            exec_cmd(cmd, g_params);
+            gx_one(cmd, g_params);
         }
     } else if (need == 1) {
-        exec_cmd(cmd, &value);
+        gx_one(cmd, &value);
     } else {
         g_cur_cmd = cmd;
         g_param_need = need;
@@ -695,6 +861,12 @@ void psp_gx_stat_write(u32 value)
 void psp_gx3d_swap_buffers(uint32_t sort_mode, uint32_t buffer_mode)
 {
     Ds3dScene* sc = &g_scenes[g_build_idx];
+    close_draw();
+    sc->num_verts = (uint32_t)(G.next_vert - sc->verts);
+    sc->min_w = G.min_w;
+    sc->max_w = G.max_w;
+    sc->min_z = G.min_z;
+    sc->max_z = G.max_z;
     sc->clear_color = GX_REG32(0x04000350u);
     sc->clear_depth = GX_REG16(0x04000354u);
     sc->disp3dcnt   = REG_DISP3DCNT;
@@ -705,12 +877,7 @@ void psp_gx3d_swap_buffers(uint32_t sort_mode, uint32_t buffer_mode)
 
     /* Flip to next build buffer */
     g_build_idx ^= 1;
-    Ds3dScene* next = &g_scenes[g_build_idx];
-    next->num_verts = 0;
-    next->num_draws = 0;
-    next->valid = 0;
-    g_in_prim = 0;
-    g_cur_draw_idx = -1;
+    open_scene();
 }
 
 const Ds3dScene* psp_gx3d_get_scene(void)
@@ -825,14 +992,15 @@ void G3X_ResetMtxStack()
     mat_ident(&g_tex_mtx);
     mat_ident(&g_pos_mtx);
     mat_ident(&g_vec_mtx);
-    g_clip_dirty = 1;
+    G.clip_dirty = 1;
+    G.light_dirty = 1;
 }
 
 void G3X_InitMtxStack()
 {
     G3X_ResetMtxStack();
     mat_ident(&g_proj_mtx);
-    g_clip_dirty = 1;
+    G.clip_dirty = 1;
 }
 
 void G3i_PerspectiveW_(fx32 fovySin, fx32 fovyCos, fx32 aspect, fx32 near, fx32 far, fx32 scaleW, s32 draw, MtxFx44* out)
@@ -861,7 +1029,7 @@ void G3i_PerspectiveW_(fx32 fovySin, fx32 fovyCos, fx32 aspect, fx32 near, fx32 
     if (draw) {
         g_mtx_mode = GX_MTXMODE_PROJECTION;
         g_proj_mtx = m;
-        g_clip_dirty = 1;
+        G.clip_dirty = 1;
     }
 }
 
@@ -889,7 +1057,7 @@ void G3i_OrthoW_(fx32 top, fx32 bottom, fx32 left, fx32 right, fx32 near, fx32 f
     if (draw) {
         g_mtx_mode = GX_MTXMODE_PROJECTION;
         g_proj_mtx = m;
-        g_clip_dirty = 1;
+        G.clip_dirty = 1;
     }
 }
 
@@ -934,7 +1102,7 @@ void G3i_LookAt_(const VecFx32* pos, const VecFx32* up, const VecFx32* target, s
         g_pos_mtx = m;
         g_vec_mtx = m;
         g_vec_mtx.m[12] = g_vec_mtx.m[13] = g_vec_mtx.m[14] = 0.0f;
-        g_clip_dirty = 1;
+        G.clip_dirty = 1;
     }
 }
 

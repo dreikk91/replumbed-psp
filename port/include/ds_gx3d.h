@@ -16,8 +16,11 @@ extern "C" {
 typedef struct {
     float x, y, z, w;
     float u, v;       /* texels (0..texW, 0..texH) */
-    uint32_t color;   /* 0xAABBGGRR */
-} Ds3dVert;
+    uint32_t color;   /* 0xAABBGGRR; the alpha comes from the draw (poly_attr) */
+    uint32_t flags;   /* DS3D_FLAG_*: which clip planes this vertex is outside of */
+} __attribute__((aligned(16))) Ds3dVert;
+
+#define DS3D_FLAG_NEAR    0x00004040u /* behind the near plane (z + w < 0), or w too small to divide by */
 
 typedef struct {
     uint32_t first_vert;
@@ -31,12 +34,14 @@ typedef struct {
     uint8_t  is_translucent;
     uint8_t  depth_equal;
     uint8_t  xlu_depth_write;
-    uint8_t  pad;
+    uint8_t  invisible;    /* every vertex is outside the same plane */
 } Ds3dDraw;
 
 typedef struct {
     uint32_t num_verts;
     uint32_t num_draws;
+    int32_t  min_w, max_w; /* range over the vertices in front of the near plane, as float bits; min > max if none */
+    float    min_z, max_z;
     uint32_t clear_color;  /* raw DS REG_CLEAR_COLOR */
     uint16_t clear_depth;  /* raw DS REG_CLEAR_DEPTH */
     uint16_t disp3dcnt;    /* raw DS REG_DISP3DCNT */
@@ -44,9 +49,16 @@ typedef struct {
     uint8_t  valid;
     uint8_t  manual_sort;
     uint8_t  w_buffer;
-    Ds3dVert verts[DS3D_MAX_VERTS];
+    Ds3dVert verts[DS3D_MAX_VERTS] __attribute__((aligned(64))); /* whole cache lines, see ds_new_cache_line */
     Ds3dDraw draws[DS3D_MAX_DRAWS];
 } Ds3dScene;
+
+/* Gives the 64-byte cache line at p to the CPU without reading it from memory first: only for a line that is about
+ * to be overwritten (its old contents are lost). */
+static inline void ds_new_cache_line(void *p)
+{
+    __asm__ volatile("cache 0x18, 0(%0)" : : "r"(p) : "memory");
+}
 
 /* Double-buffered 3D scene: game builds into front, SwapBuffers flips to renderable scene. */
 const Ds3dScene *psp_gx3d_get_scene(void);

@@ -43,8 +43,26 @@ static uint16_t drawn_tile(uint16_t t)
     return kind ? blank : t;
 }
 
-/* Pre-resolved tile -> 4 BG2 screen entries buffer (rebuilt once per frame only while in a level). */
+/* Tile -> 4 BG2 screen entries, resolved on first use in each frame (a level has ~1000 tiles, a screen shows ~100). */
 static uint16_t g_resolved_entries[0x1000 * 4];
+static uint32_t g_resolved_frame[0x1000];
+static uint32_t g_terrain_frame = 0;
+
+void psp_level_resolve_tile(uint32_t t)
+{
+    const uint16_t* src = (const uint16_t*)StageLayout::tileCells + (uint32_t)drawn_tile((uint16_t)t) * 4;
+    memcpy(&g_resolved_entries[t * 4], src, 8);
+    g_resolved_frame[t] = g_terrain_frame;
+}
+
+/* Largest tile number of a chunk. Chunks are rescanned one per frame: the game edits them in place. */
+static uint16_t chunk_max_tile(const uint16_t* p)
+{
+    uint16_t m = 0;
+    for (int k = 0; k < 256; k++)
+        if (p[k] > m) m = p[k];
+    return m;
+}
 
 int psp_level_read_terrain(PspLevelTerrain *out)
 {
@@ -70,31 +88,27 @@ int psp_level_read_terrain(PspLevelTerrain *out)
     if (max_chunk <= 0 || max_chunk > 256)
         return 0;
 
-    uint16_t max_tile = 0;
+    static const uint16_t* seen[256];
+    static uint16_t chunk_max[256];
+    static uint32_t rescan = 0;
+    rescan++;
     for (int c = 0; c < max_chunk; c++) {
         const uint16_t* p = StageLayout::chunks[c];
         if (!p) return 0;
         out->chunks[c] = p;
-        for (int k = 0; k < 256; k++) {
-            if (p[k] > max_tile) max_tile = p[k];
+        if (p != seen[c] || c == (int)(rescan & 0xFFu)) {
+            seen[c] = p;
+            chunk_max[c] = chunk_max_tile(p);
         }
+        if (chunk_max[c] >= 0x1000)
+            return 0;
     }
-    if (max_tile >= 0x1000)
-        return 0;
-
-    const uint16_t* cells = (const uint16_t*)StageLayout::tileCells;
-    uint32_t count = (uint32_t)max_tile + 1;
-    for (uint32_t t = 0; t < count; t++) {
-        uint16_t d = drawn_tile((uint16_t)t);
-        const uint16_t* src = cells + (uint32_t)d * 4;
-        g_resolved_entries[t * 4 + 0] = src[0];
-        g_resolved_entries[t * 4 + 1] = src[1];
-        g_resolved_entries[t * 4 + 2] = src[2];
-        g_resolved_entries[t * 4 + 3] = src[3];
-    }
+    g_terrain_frame++;
 
     out->tile_cells = g_resolved_entries;
-    out->tile_count = count;
+    out->tile_count = 0x1000;
+    out->tile_frame = g_resolved_frame;
+    out->frame = g_terrain_frame;
     out->cam_x = (uint16_t)((int32_t)Stage::cameraX[0] >> 12);
     out->cam_y = (uint16_t)((int32_t)Stage::cameraY[0] >> 12);
     out->loop_mask = (Stage::stageBlocks.header && (Stage::stageBlocks.header->settings & STAGE_WRAP_AROUND))

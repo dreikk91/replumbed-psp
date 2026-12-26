@@ -13,7 +13,8 @@ extern "C" {
 #define FBP0_OFF   0u
 #define FBP1_OFF   ((unsigned int)(BUF_W * SCR_H * 2)) /* 278,528 bytes (5650) */
 #define ZBP_OFF    ((unsigned int)(BUF_W * SCR_H * 4)) /* 557,056 bytes (16-bit depth) */
-#define VRAM_FREE_OFF ((unsigned int)(BUF_W * SCR_H * 6)) /* 835,584 bytes -> ~1.2 MB free eDRAM */
+#define FBP2_OFF   ((unsigned int)(BUF_W * SCR_H * 6)) /* 835,584 bytes (5650) */
+#define VRAM_FREE_OFF ((unsigned int)(BUF_W * SCR_H * 8)) /* 1,114,112 bytes -> ~960 KB free eDRAM */
 #define VRAM_TOTAL    (2u * 1024u * 1024u)
 
 /* Compact 2D vertex formats (non-indexed, RAM-resident per PSPBench rules) */
@@ -57,9 +58,6 @@ void ge_striped_clear(uint32_t abgr_color, uint16_t depth_val, int clear_color, 
 
 /* Draw a colored 2D rectangle (screen coordinates). */
 void ge_draw_rect(int x0, int y0, int x1, int y1, uint32_t abgr_color);
-
-/* Draw tiny built-in bitmap text for FPS / profiler OSD. */
-void ge_osd_printf(int x, int y, uint32_t abgr_color, const char *fmt, ...);
 
 /* Sub-renderers */
 void ge_2d_init(void);

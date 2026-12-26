@@ -127,11 +127,21 @@ static TexCacheEntry *get_ds_texture(uint32_t tex_param, uint32_t pltt_base)
     uint32_t cur_tgen = g_ds_tex_gen;
     uint32_t cur_pgen = g_ds_texpltt_gen;
 
+    static uint8_t hint[64]; /* where this texture was found last time */
+    uint8_t *h_slot = &hint[(key_param ^ (key_param >> 7) ^ (key_param >> 20) ^ pltt_base) & 63u];
+    TexCacheEntry *he = &g_tex_cache[*h_slot];
+    if (he->valid && he->tex_param == key_param && he->pltt_base == pltt_base &&
+        he->tex_gen == cur_tgen && he->pltt_gen == cur_pgen) {
+        he->last_frame = g_tex_frame;
+        return he;
+    }
+
     int lru = 0;
     uint32_t lru_frame = 0xFFFFFFFFu;
     for (int i = 0; i < TEX_CACHE_SLOTS; i++) {
         TexCacheEntry *e = &g_tex_cache[i];
         if (e->valid && e->tex_param == key_param && e->pltt_base == pltt_base) {
+            *h_slot = (uint8_t)i;
             if (e->tex_gen == cur_tgen && e->pltt_gen == cur_pgen) {
                 e->last_frame = g_tex_frame;
                 return e;
@@ -548,100 +558,125 @@ static inline void project_vert(const Ds3dVert *v, GeVtx3DScreen *o,
     o->z = sz;
 }
 
-static void emit_screen_tri(const Ds3dVert tri[3], uint8_t cull_mode,
-                            float vp_x0, float vp_y0, float vp_w, float vp_h,
-                            GeVtx3DScreen *dst, int *nv, int max_v)
+typedef struct {
+    const Ds3dVert *src;   /* the draw's vertices in clip space */
+    GeVtx3DScreen *out;    /* all vertices of the frame in screen space */
+    uint16_t *idx;
+    int base;              /* the draw's first vertex in out */
+    int nv, max_v;
+    int ni, max_i;
+    float vp_x0, vp_y0, vp_w, vp_h;
+    uint32_t alpha;
+    uint8_t cull_mode;
+} TriSink;
+
+/* Rare: the triangle crosses the near plane -> exact clip */
+static __attribute__((noinline)) void emit_tri_clipped(TriSink *k, int a, int b, int c)
 {
-    if (*nv + 6 > max_v) return;
+    Ds3dVert tri[3] = { k->src[a], k->src[b], k->src[c] };
+    for (int i = 0; i < 3; i++)
+        tri[i].color = (tri[i].color & 0x00FFFFFFu) | k->alpha;
     Ds3dVert clipped[4];
     int nc = clip_tri_near(tri, clipped);
-    if (nc < 3) return;
+    if (nc < 3 || k->nv + nc > k->max_v) return;
 
     GeVtx3DScreen proj[4];
     for (int i = 0; i < nc; i++)
-        project_vert(&clipped[i], &proj[i], vp_x0, vp_y0, vp_w, vp_h);
+        project_vert(&clipped[i], &proj[i], k->vp_x0, k->vp_y0, k->vp_w, k->vp_h);
 
     /* Screen-space winding test (DS cull: 0=ALL, 1=FRONT, 2=BACK, 3=NONE) */
-    if (cull_mode != 3) {
-        if (cull_mode == 0) return;
+    if (k->cull_mode != 3) {
         float cross = (proj[1].x - proj[0].x) * (proj[2].y - proj[0].y) -
                       (proj[1].y - proj[0].y) * (proj[2].x - proj[0].x);
         /* In screen coords (Y down): CCW on DS (Y up) has cross < 0 = front-facing */
-        if (cull_mode == 2 && cross > 0.0f) return; /* cull back */
-        if (cull_mode == 1 && cross < 0.0f) return; /* cull front */
+        if (k->cull_mode == 2 && cross > 0.0f) return; /* cull back */
+        if (k->cull_mode == 1 && cross < 0.0f) return; /* cull front */
     }
 
-    dst[(*nv)++] = proj[0];
-    dst[(*nv)++] = proj[1];
-    dst[(*nv)++] = proj[2];
-    if (nc == 4) {
-        dst[(*nv)++] = proj[0];
-        dst[(*nv)++] = proj[2];
-        dst[(*nv)++] = proj[3];
+    int first = k->nv;
+    for (int i = 0; i < nc; i++)
+        k->out[k->nv++] = proj[i];
+    for (int i = 2; i < nc; i++) {
+        k->idx[k->ni++] = (uint16_t)first;
+        k->idx[k->ni++] = (uint16_t)(first + i - 1);
+        k->idx[k->ni++] = (uint16_t)(first + i);
     }
 }
 
-/* Fast-path triangle emit: trivial frustum reject, direct projection without struct copies,
- * backface cull before writing UVs/colors, fallback to near-plane clipper only when crossing near! */
-static inline void emit_tri_fast(const Ds3dVert *a, const Ds3dVert *b, const Ds3dVert *c,
-                                 uint8_t cull_mode,
-                                 float vp_x0, float vp_y0, float vp_w, float vp_h,
-                                 GeVtx3DScreen *dst, int *nv, int max_v)
+/* Loads the viewport and depth mapping into the VFPU for project_draw. */
+static void load_projection(float vp_x0, float vp_y0, float vp_w, float vp_h)
 {
-    if (cull_mode == 0 || *nv + 6 > max_v) return;
+    static float k[5][4] __attribute__((aligned(16)));
+    float hw = vp_w * 0.5f, hh = vp_h * 0.5f;
+    k[0][0] = hw;           k[0][1] = -hh;          k[0][2] = g_depth_scale; k[0][3] = g_depth_min;
+    k[1][0] = vp_x0 + hw;   k[1][1] = vp_y0 + hh;   k[1][2] = 16.0f;         k[1][3] = 0.0f;
+    k[2][0] = -1024.0f;     k[2][1] = -1024.0f;     k[2][2] = 0.0f;          k[2][3] = 0.0f; /* GE safe guard band */
+    k[3][0] = 1504.0f;      k[3][1] = 1296.0f;      k[3][2] = 65534.0f;      k[3][3] = 0.0f;
+    __asm__ volatile("lv.q C400, 0(%0)\n lv.q C410, 16(%0)\n lv.q C420, 32(%0)\n lv.q C430, 48(%0)\n"
+                     : : "r"(k), "m"(k));
+}
 
-    float wa = a->w, wb = b->w, wc = c->w;
-    float da = a->z + wa, db = b->z + wb, dc = c->z + wc;
+/* Projects a draw's vertices, two at a time so that the VFPU does not wait for its own results. Strips and quads share
+ * vertices, so each one is projected once and the triangles are index lists. Vertices behind the near plane give
+ * garbage here; their triangles are clipped from the originals instead. An odd count writes one vertex too many.
+ * new_line: first cache line of the output that nothing was written to yet; returns its new value. */
+static char *project_draw(const Ds3dVert *v, int n, uint32_t alpha, GeVtx3DScreen *o, char *new_line)
+{
+    uint32_t alpha8 = alpha >> 24;
+#define PROJECT(DEPTH)                                                                                      \
+    for (int i = 0; i < n; i += 2, v += 2, o += 2) {                                                        \
+        if (new_line < (char *)(o + 2)) {                                                                   \
+            ds_new_cache_line(new_line);                                                                    \
+            new_line += 64;                                                                                 \
+        }                                                                                                   \
+        uint32_t a, b, c;                                                                                   \
+        __asm__ volatile("lv.q C000, 0(%3)\n lv.q C100, 32(%3)\n"                                           \
+                         "vrcp.s S010, S003\n vrcp.s S110, S103\n"                                          \
+                         "lw %0, 16(%3)\n lw %1, 20(%3)\n lw %2, 24(%3)\n"                                  \
+                         "ins %2, %5, 24, 8\n"                                                              \
+                         "sw %0, 0(%4)\n sw %1, 4(%4)\n sw %2, 8(%4)\n"                                     \
+                         "vscl.t C000, C000, S010\n vscl.t C100, C100, S110\n"                              \
+                         "lw %0, 48(%3)\n lw %1, 52(%3)\n lw %2, 56(%3)\n"                                  \
+                         DEPTH                                                                              \
+                         "vsub.s S002, S002, S403\n vsub.s S102, S102, S403\n"                              \
+                         "ins %2, %5, 24, 8\n"                                                              \
+                         "sw %0, 24(%4)\n"                                                                  \
+                         "vmul.t C000, C000, C400\n vmul.t C100, C100, C400\n"                              \
+                         "sw %1, 28(%4)\n sw %2, 32(%4)\n"                                                  \
+                         "vadd.t C000, C000, C410\n vadd.t C100, C100, C410\n"                              \
+                         "vmax.t C000, C000, C420\n vmax.t C100, C100, C420\n"                              \
+                         "vmin.t C000, C000, C430\n vmin.t C100, C100, C430\n"                              \
+                         "sv.s S000, 12(%4)\n sv.s S001, 16(%4)\n sv.s S002, 20(%4)\n"                      \
+                         "sv.s S100, 36(%4)\n sv.s S101, 40(%4)\n sv.s S102, 44(%4)\n"                      \
+                         : "=&r"(a), "=&r"(b), "=&r"(c) : "r"(v), "r"(o), "r"(alpha8) : "memory");          \
+    }
+    if (g_use_w_depth) {
+        PROJECT("vmov.s S002, S003\n vmov.s S102, S103\n")
+    } else {
+        PROJECT("")
+    }
+#undef PROJECT
+    return new_line;
+}
 
-    /* All 3 behind near plane -> reject immediately */
-    if (da < 0.0f && db < 0.0f && dc < 0.0f) return;
-
-    /* Fast path: all 3 in front of near plane (99.8% of NSMB triangles!) */
-    if (da >= 0.0f && db >= 0.0f && dc >= 0.0f && wa > 1e-4f && wb > 1e-4f && wc > 1e-4f) {
-        /* Trivial clip-space frustum reject (wide X guard for 16:9) */
-        if ((a->x < -wa && b->x < -wb && c->x < -wc) ||
-            (a->x >  wa && b->x >  wb && c->x >  wc) ||
-            (a->y < -wa && b->y < -wb && c->y < -wc) ||
-            (a->y >  wa && b->y >  wb && c->y >  wc))
-            return;
-
-        float hw = vp_w * 0.5f, hh = vp_h * 0.5f;
-        float cx = vp_x0 + hw,  cy = vp_y0 + hh;
-
-        float iwa = 1.0f / wa, iwb = 1.0f / wb, iwc = 1.0f / wc;
-        float x0 = cx + a->x * iwa * hw, y0 = cy - a->y * iwa * hh;
-        float x1 = cx + b->x * iwb * hw, y1 = cy - b->y * iwb * hh;
-        float x2 = cx + c->x * iwc * hw, y2 = cy - c->y * iwc * hh;
-
-        if (cull_mode != 3) {
-            float cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-            if (cull_mode == 2 && cross > 0.0f) return;
-            if (cull_mode == 1 && cross < 0.0f) return;
-        }
-
-        /* Clamp to PSP GE safe guard band */
-        if (x0 < -1024.0f) x0 = -1024.0f; else if (x0 > 1504.0f) x0 = 1504.0f;
-        if (y0 < -1024.0f) y0 = -1024.0f; else if (y0 > 1296.0f) y0 = 1296.0f;
-        if (x1 < -1024.0f) x1 = -1024.0f; else if (x1 > 1504.0f) x1 = 1504.0f;
-        if (y1 < -1024.0f) y1 = -1024.0f; else if (y1 > 1296.0f) y1 = 1296.0f;
-        if (x2 < -1024.0f) x2 = -1024.0f; else if (x2 > 1504.0f) x2 = 1504.0f;
-        if (y2 < -1024.0f) y2 = -1024.0f; else if (y2 > 1296.0f) y2 = 1296.0f;
-
-        float z0 = map_depth_16(a->z, wa, iwa);
-        float z1 = map_depth_16(b->z, wb, iwb);
-        float z2 = map_depth_16(c->z, wc, iwc);
-
-        GeVtx3DScreen *o = &dst[*nv];
-        o[0].u = a->u; o[0].v = a->v; o[0].color = a->color; o[0].x = x0; o[0].y = y0; o[0].z = z0;
-        o[1].u = b->u; o[1].v = b->v; o[1].color = b->color; o[1].x = x1; o[1].y = y1; o[1].z = z1;
-        o[2].u = c->u; o[2].v = c->v; o[2].color = c->color; o[2].x = x2; o[2].y = y2; o[2].z = z2;
-        *nv += 3;
+static inline __attribute__((always_inline)) void emit_tri(TriSink *k, int a, int b, int c)
+{
+    uint32_t fa = k->src[a].flags, fb = k->src[b].flags, fc = k->src[c].flags;
+    if (fa & fb & fc) return; /* all three outside the same plane */
+    if (k->ni + 6 > k->max_i) return;
+    if ((fa | fb | fc) & DS3D_FLAG_NEAR) {
+        emit_tri_clipped(k, a, b, c);
         return;
     }
-
-    /* Rare fallback: triangle straddles near plane -> exact clip */
-    Ds3dVert tri[3] = { *a, *b, *c };
-    emit_screen_tri(tri, cull_mode, vp_x0, vp_y0, vp_w, vp_h, dst, nv, max_v);
+    a += k->base; b += k->base; c += k->base;
+    if (k->cull_mode != 3) {
+        const GeVtx3DScreen *pa = &k->out[a], *pb = &k->out[b], *pc = &k->out[c];
+        float cross = (pb->x - pa->x) * (pc->y - pa->y) - (pb->y - pa->y) * (pc->x - pa->x);
+        if (k->cull_mode == 2 ? cross > 0.0f : cross < 0.0f) return;
+    }
+    uint16_t *o = &k->idx[k->ni];
+    o[0] = (uint16_t)a; o[1] = (uint16_t)b; o[2] = (uint16_t)c;
+    k->ni += 3;
 }
 
 uint32_t g_prof_3d_us = 0;
@@ -658,36 +693,26 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
 
     /* Compute tight depth bounds across the scene so PSP's 16-bit Z-buffer gets full precision!
      * For perspective scenes (or DS GX_BUFFERMODE_W), linear W-buffering eliminates Z-fighting. */
-    float min_w = 1e30f, max_w = -1e30f;
+    union { int32_t i; float f; } lo = { sc->min_w }, hi = { sc->max_w };
+    float min_w = lo.f, max_w = hi.f;
+    int has_w = sc->min_w <= sc->max_w;
+    int perspective = has_w && max_w > min_w * 1.05f && min_w > 0.01f;
     float min_nz = 1e30f, max_nz = -1e30f;
-    for (uint32_t i = 0; i < sc->num_verts; i++) {
-        float w = sc->verts[i].w;
-        float z = sc->verts[i].z;
-        if (w > 1e-4f && z + w >= 0.0f) {
-            if (w < min_w) min_w = w;
-            if (w > max_w) max_w = w;
-            float nz = z / w;
-            if (nz >= -1.05f && nz <= 1.05f) {
-                if (nz < min_nz) min_nz = nz;
-                if (nz > max_nz) max_nz = nz;
-            }
-        }
+    if (has_w && !perspective) { /* w is the same everywhere */
+        min_nz = sc->min_z / max_w;
+        max_nz = sc->max_z / max_w;
+        if (min_nz < -1.05f) min_nz = -1.05f;
+        if (max_nz > 1.05f) max_nz = 1.05f;
     }
-    if (sc->w_buffer && max_w > min_w + 1e-3f) {
+    /* If perspective (w varies significantly), linear W still beats 16-bit 1/z by 100x! */
+    if (has_w && (perspective || (sc->w_buffer && max_w > min_w + 1e-3f))) {
         g_use_w_depth = 1;
         g_depth_min = min_w;
         g_depth_scale = 65480.0f / (max_w - min_w);
     } else if (max_nz > min_nz + 1e-5f) {
-        /* If perspective (w varies significantly), linear W still beats 16-bit 1/z by 100x! */
-        if (max_w > min_w * 1.05f && min_w > 0.01f) {
-            g_use_w_depth = 1;
-            g_depth_min = min_w;
-            g_depth_scale = 65480.0f / (max_w - min_w);
-        } else {
-            g_use_w_depth = 0;
-            g_depth_min = min_nz;
-            g_depth_scale = 65480.0f / (max_nz - min_nz);
-        }
+        g_use_w_depth = 0;
+        g_depth_min = min_nz;
+        g_depth_scale = 65480.0f / (max_nz - min_nz);
     } else {
         g_use_w_depth = 0;
         g_depth_min = -1.0f;
@@ -732,7 +757,27 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
     int tex_enabled_global = (sc->disp3dcnt & 1u) != 0;
 
     /* Batch consecutive draws with identical texture/state into ONE sceGuDrawArray! */
-    #define BATCH_MAX_V 4096
+    #define BATCH_MAX_I  65535 /* the GE's limit for one draw */
+    #define DRAW_MAX_V   4096
+    #define CLIP_EXTRA_V 2048  /* room for the vertices made by near-plane clipping */
+    uint32_t loaded_vp = 0;
+    int vp_loaded = 0;
+    TriSink k;
+    k.nv = 0;
+    k.ni = 0;
+    k.max_v = (int)sc->num_verts + CLIP_EXTRA_V;
+    k.max_i = (int)sc->num_verts * 3 + CLIP_EXTRA_V * 2;
+    /* 8 more: an odd draw writes one too many, and whole cache lines are claimed */
+    k.out = (GeVtx3DScreen *)ge_alloc_verts((unsigned int)(k.max_v + 8) * sizeof(GeVtx3DScreen));
+    k.idx = (uint16_t *)ge_alloc_verts((unsigned int)k.max_i * 2u);
+    if (!k.out || !k.idx) {
+        if (k.out) ge_commit_verts(k.out, 0);
+        return;
+    }
+    char *new_line = (char *)(((uintptr_t)k.out + 63u) & ~(uintptr_t)63u);
+
+    static uint16_t xlu_list[DS3D_MAX_DRAWS]; /* found in the first pass, so the second need not read every draw */
+    uint32_t num_xlu = 0;
 
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 0) {
@@ -747,12 +792,18 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
         uint32_t cur_pltt_base = 0xFFFFFFFFu;
         uint32_t cur_state_key = 0xFFFFFFFFu;
         int cur_textured = -1;
-        GeVtx3DScreen *batch = NULL;
-        int batch_nv = 0;
+        int batch_start = k.ni;
 
-        for (uint32_t di = 0; di < sc->num_draws; di++) {
-            const Ds3dDraw *d = &sc->draws[di];
-            if ((int)d->is_translucent != pass || d->num_verts < 3) continue;
+        uint32_t num = pass ? num_xlu : sc->num_draws;
+        for (uint32_t di = 0; di < num; di++) {
+            const Ds3dDraw *d = &sc->draws[pass ? xlu_list[di] : di];
+            if (pass == 0) {
+                if (d->num_verts < 3 || d->invisible || d->cull_mode == 0) continue;
+                if (d->is_translucent) {
+                    xlu_list[num_xlu++] = (uint16_t)di;
+                    continue;
+                }
+            }
 
             uint32_t tfmt = tex_enabled_global ? ((d->tex_param >> 26) & 7u) : 0u;
             uint32_t pmode = (d->poly_attr >> 4) & 3u;
@@ -760,15 +811,13 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
                                  (pmode << 2) | ((tfmt != 0) ? 16u : 0u);
             int need_flush = (state_key != cur_state_key) ||
                              (tfmt != 0 && (d->tex_param != cur_tex_param || d->pltt_base != cur_pltt_base)) ||
-                             (batch_nv + (int)d->num_verts * 3 > BATCH_MAX_V);
+                             (k.ni - batch_start + DRAW_MAX_V * 6 > BATCH_MAX_I);
 
-            if (need_flush && batch && batch_nv > 0) {
-                ge_commit_verts(batch, (unsigned int)batch_nv * sizeof(GeVtx3DScreen));
+            if (need_flush && k.ni > batch_start) {
                 sceGuDrawArray(GU_TRIANGLES,
-                               GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
-                               batch_nv, NULL, batch);
-                batch = NULL;
-                batch_nv = 0;
+                               GU_INDEX_16BIT | GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+                               k.ni - batch_start, &k.idx[batch_start], k.out);
+                batch_start = k.ni;
             }
 
             if (state_key != cur_state_key || (tfmt != 0 && (d->tex_param != cur_tex_param || d->pltt_base != cur_pltt_base))) {
@@ -806,73 +855,82 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
                 cur_state_key = state_key;
             }
 
-            if (!batch) {
-                batch = (GeVtx3DScreen *)ge_alloc_verts(BATCH_MAX_V * sizeof(GeVtx3DScreen));
-                if (!batch) break;
-                batch_nv = 0;
-            }
-
             float vp_x0 = base_3d_x + ((float)d->vp_x0 * (1.0f / 256.0f)) * base_3d_w;
             float vp_w  = ((float)(d->vp_x1 - d->vp_x0 + 1) * (1.0f / 256.0f)) * base_3d_w;
             float vp_y0 = (float)dst_y + ((float)(191 - d->vp_y1) * scale_y);
             float vp_h  = (float)(d->vp_y1 - d->vp_y0 + 1) * scale_y;
 
-            const Ds3dVert *sv = &sc->verts[d->first_vert];
             int n = (int)d->num_verts;
-            uint8_t cm = d->cull_mode;
-            int prev_batch_nv = batch_nv;
+            if (n > DRAW_MAX_V) n = DRAW_MAX_V;
+            if (k.nv + n > k.max_v) break;
+            int prev_ni = k.ni;
+
+            uint32_t vp_key;
+            memcpy(&vp_key, &d->vp_x0, 4);
+            if (!vp_loaded || vp_key != loaded_vp) {
+                load_projection(vp_x0, vp_y0, vp_w, vp_h);
+                loaded_vp = vp_key;
+                vp_loaded = 1;
+            }
+            k.src = &sc->verts[d->first_vert];
+            k.vp_x0 = vp_x0; k.vp_y0 = vp_y0; k.vp_w = vp_w; k.vp_h = vp_h;
+            k.cull_mode = d->cull_mode;
+            uint32_t alpha5 = (d->poly_attr >> 16) & 0x1Fu;
+            k.alpha = (alpha5 == 0) ? 0xFF000000u : (((alpha5 << 3) | (alpha5 >> 2)) << 24);
+            k.base = k.nv;
+            k.nv += n;
+            new_line = project_draw(k.src, n, k.alpha, &k.out[k.base], new_line);
 
             if (d->prim_type == 0) {
                 for (int i = 0; i + 2 < n; i += 3)
-                    emit_tri_fast(&sv[i], &sv[i + 1], &sv[i + 2], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
+                    emit_tri(&k, i, i + 1, i + 2);
             } else if (d->prim_type == 1) {
                 for (int i = 0; i + 3 < n; i += 4) {
-                    emit_tri_fast(&sv[i], &sv[i + 1], &sv[i + 2], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
-                    emit_tri_fast(&sv[i], &sv[i + 2], &sv[i + 3], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
+                    emit_tri(&k, i, i + 1, i + 2);
+                    emit_tri(&k, i, i + 2, i + 3);
                 }
             } else if (d->prim_type == 2) {
-                for (int i = 0; i + 2 < n; i++) {
-                    if ((i & 1) == 0)
-                        emit_tri_fast(&sv[i], &sv[i + 1], &sv[i + 2], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
-                    else
-                        emit_tri_fast(&sv[i + 1], &sv[i], &sv[i + 2], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
-                }
+                for (int i = 0; i + 2 < n; i++)
+                    emit_tri(&k, i + (i & 1), i + 1 - (i & 1), i + 2);
             } else {
                 for (int i = 0; i + 3 < n; i += 2) {
-                    emit_tri_fast(&sv[i], &sv[i + 1], &sv[i + 3], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
-                    emit_tri_fast(&sv[i], &sv[i + 3], &sv[i + 2], cm, vp_x0, vp_y0, vp_w, vp_h, batch, &batch_nv, BATCH_MAX_V);
+                    emit_tri(&k, i, i + 1, i + 3);
+                    emit_tri(&k, i, i + 3, i + 2);
                 }
+            }
+            if (k.nv != k.base + n) { /* clipping added vertices: do not claim the lines they are in */
+                char *used = (char *)(((uintptr_t)&k.out[k.nv] + 63u) & ~(uintptr_t)63u);
+                if (new_line < used) new_line = used;
             }
 
             /* Widescreen fix for full-DS-screen untextured translucent flashes (e.g. TitleCloud lightning):
              * expand 4:3 edge-to-edge screen overlays to span the full 16:9 PSP viewport cleanly! */
-            if (pass == 1 && tfmt == 0 && batch_nv - prev_batch_nv == 6) {
+            if (pass == 1 && tfmt == 0 && k.ni - prev_ni == 6) {
                 float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
-                for (int k = prev_batch_nv; k < batch_nv; k++) {
-                    if (batch[k].x < xmin) xmin = batch[k].x;
-                    if (batch[k].x > xmax) xmax = batch[k].x;
-                    if (batch[k].y < ymin) ymin = batch[k].y;
-                    if (batch[k].y > ymax) ymax = batch[k].y;
+                for (int i = prev_ni; i < k.ni; i++) {
+                    const GeVtx3DScreen *o = &k.out[k.idx[i]];
+                    if (o->x < xmin) xmin = o->x;
+                    if (o->x > xmax) xmax = o->x;
+                    if (o->y < ymin) ymin = o->y;
+                    if (o->y > ymax) ymax = o->y;
                 }
                 if (xmin <= (float)dst_x + (float)dst_w * 0.22f &&
                     xmax >= (float)dst_x + (float)dst_w * 0.78f &&
                     ymin <= (float)dst_y + 12.0f &&
                     ymax >= (float)(dst_y + dst_h) - 12.0f) {
                     float midx = (xmin + xmax) * 0.5f;
-                    for (int k = prev_batch_nv; k < batch_nv; k++) {
-                        batch[k].x = (batch[k].x < midx) ? (float)dst_x : (float)(dst_x + dst_w);
+                    for (int i = prev_ni; i < k.ni; i++) { /* shared vertices: moving one twice changes nothing */
+                        GeVtx3DScreen *o = &k.out[k.idx[i]];
+                        o->x = (o->x < midx) ? (float)dst_x : (float)(dst_x + dst_w);
                     }
                 }
             }
         }
 
-        if (batch && batch_nv > 0) {
-            ge_commit_verts(batch, (unsigned int)batch_nv * sizeof(GeVtx3DScreen));
+        if (k.ni > batch_start) {
             sceGuDrawArray(GU_TRIANGLES,
-                           GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
-                           batch_nv, NULL, batch);
-        } else if (batch) {
-            ge_commit_verts(batch, 0);
+                           GU_INDEX_16BIT | GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
+                           k.ni - batch_start, &k.idx[batch_start], k.out);
         }
     }
 
@@ -880,5 +938,6 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
     sceGuDisable(GU_DEPTH_TEST);
     sceGuDepthMask(GU_FALSE);
     sceGuDepthFunc(GU_LEQUAL);
+    ge_commit_verts(k.idx, (unsigned int)k.ni * 2u);
     g_prof_3d_us += sceKernelGetSystemTimeLow() - t0_3d;
 }

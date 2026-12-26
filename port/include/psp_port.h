@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define NSMB_PSP_BUILD_NUM 9
+#define NSMB_PSP_BUILD_NUM 10
 
 /* Nitro OSThread stacks are carved out of the PSP main thread's own stack: the firmware switches the
  * console off when a system call is made with $sp outside the calling thread's stack (PPSSPP does not check). */
@@ -29,6 +29,7 @@ int psp_is_ppsspp(void);
 int psp_is_running(void);
 int psp_cpu_mhz(void);
 uint32_t psp_frame_count(void);
+void psp_ge_request_shot(void); /* PSPLink tests: save the next rendered frame to host0: */
 void psp_note_frame(void);
 
 /* ROM & asset loader (psp_rom.cpp) */
@@ -110,10 +111,13 @@ typedef struct {
     const uint16_t *chunks[256];
     const uint16_t *tile_cells;
     uint32_t tile_count;
+    const uint32_t *tile_frame; /* tile_cells[t] is valid when tile_frame[t] == frame, else call psp_level_resolve_tile */
+    uint32_t frame;
     int      loop_mask;
 } PspLevelTerrain;
 
 int psp_level_read_terrain(PspLevelTerrain *out);
+void psp_level_resolve_tile(uint32_t t);
 
 #ifdef __cplusplus
 }

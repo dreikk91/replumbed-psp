@@ -50,6 +50,9 @@ static uint16_t g_clut_obj_t8[2][256] __attribute__((aligned(64)));
 static uint16_t g_clut_bg_ext[2][4][16][256] __attribute__((aligned(64)));
 static uint16_t g_clut_obj_ext[2][16][256]   __attribute__((aligned(64)));
 
+/* One bit per tile of a BG page: the tile has a visible pixel. Sky and HUD layers are mostly empty tiles. */
+static uint32_t g_bg_t4_used[2][BG_T4_PAGES][32];
+static uint32_t g_bg_t8_used[2][BG_T8_PAGES][32];
 static uint32_t g_bg_t4_row_hash[2][BG_T4_PAGES][32];
 static uint32_t g_bg_t8_row_hash[2][BG_T8_PAGES][32];
 static uint32_t g_obj_t4_row_hash[2][OBJ_T4_PAGES][32];
@@ -76,9 +79,21 @@ static uint32_t fast_hash32(const void *ptr, uint32_t bytes)
     return h ? h : 1u;
 }
 
+static uint32_t used_tiles(const uint8_t *row, uint32_t row_sz, uint32_t tile_sz)
+{
+    uint32_t used = 0;
+    for (uint32_t t = 0; (t + 1u) * tile_sz <= row_sz; t++) {
+        const uint32_t *w = (const uint32_t *)(row + t * tile_sz);
+        uint32_t any = 0;
+        for (uint32_t i = 0; i < tile_sz / 4u; i++) any |= w[i];
+        if (any) used |= 1u << t;
+    }
+    return used;
+}
+
 /* Row-granular swizzle update for 4bpp atlas: only re-swizzles the 1 KB tile rows that actually changed! */
 static void update_swizzled_t4_atlas(uint8_t *dst_swiz, uint32_t row_hashes[32],
-                                     const uint8_t *src_tiles, uint32_t src_bytes)
+                                     const uint8_t *src_tiles, uint32_t src_bytes, uint32_t *used)
 {
     for (int ty = 0; ty < 32; ty++) {
         uint32_t row_off = (uint32_t)ty * 1024u;
@@ -89,6 +104,7 @@ static void update_swizzled_t4_atlas(uint8_t *dst_swiz, uint32_t row_hashes[32],
         ge_sync_before_tex_mutate();
         row_hashes[ty] = h;
 
+        if (used) used[ty] = used_tiles(src_tiles + row_off, row_sz, 32u);
         uint32_t *dst = (uint32_t *)(dst_swiz + row_off);
         for (int bx = 0; bx < 8; bx++) {
             uint32_t base_tile = (uint32_t)(ty * 32 + bx * 4);
@@ -111,7 +127,7 @@ static void update_swizzled_t4_atlas(uint8_t *dst_swiz, uint32_t row_hashes[32],
 
 /* Row-granular swizzle update for 8bpp atlas: only re-swizzles the 2 KB tile rows that actually changed! */
 static void update_swizzled_t8_atlas(uint8_t *dst_swiz, uint32_t row_hashes[32],
-                                     const uint8_t *src_tiles, uint32_t src_bytes)
+                                     const uint8_t *src_tiles, uint32_t src_bytes, uint32_t *used)
 {
     for (int ty = 0; ty < 32; ty++) {
         uint32_t row_off = (uint32_t)ty * 2048u;
@@ -122,6 +138,7 @@ static void update_swizzled_t8_atlas(uint8_t *dst_swiz, uint32_t row_hashes[32],
         ge_sync_before_tex_mutate();
         row_hashes[ty] = h;
 
+        if (used) used[ty] = used_tiles(src_tiles + row_off, row_sz, 64u);
         uint32_t *dst = (uint32_t *)(dst_swiz + row_off);
         for (int bx = 0; bx < 16; bx++) {
             uint32_t base_tile = (uint32_t)(ty * 32 + bx * 2);
@@ -211,7 +228,7 @@ static void ensure_bg_t4_page(int eng, int p)
     uint32_t off = (uint32_t)p * 32768u;
     if (off >= vram_sz) return;
     uint32_t sz = (vram_sz - off) < 32768u ? (vram_sz - off) : 32768u;
-    update_swizzled_t4_atlas(g_bg_t4[eng][p], g_bg_t4_row_hash[eng][p], vram + off, sz);
+    update_swizzled_t4_atlas(g_bg_t4[eng][p], g_bg_t4_row_hash[eng][p], vram + off, sz, g_bg_t4_used[eng][p]);
 }
 
 static void ensure_bg_t8_page(int eng, int p)
@@ -224,7 +241,7 @@ static void ensure_bg_t8_page(int eng, int p)
     uint32_t off = (uint32_t)p * 65536u;
     if (off >= vram_sz) return;
     uint32_t sz = (vram_sz - off) < 65536u ? (vram_sz - off) : 65536u;
-    update_swizzled_t8_atlas(g_bg_t8[eng][p], g_bg_t8_row_hash[eng][p], vram + off, sz);
+    update_swizzled_t8_atlas(g_bg_t8[eng][p], g_bg_t8_row_hash[eng][p], vram + off, sz, g_bg_t8_used[eng][p]);
 }
 
 static void ensure_obj_t4_page(int eng, int p)
@@ -237,7 +254,7 @@ static void ensure_obj_t4_page(int eng, int p)
     uint32_t off = (uint32_t)p * 32768u;
     if (off >= vram_sz) return;
     uint32_t sz = (vram_sz - off) < 32768u ? (vram_sz - off) : 32768u;
-    update_swizzled_t4_atlas(g_obj_t4[eng][p], g_obj_t4_row_hash[eng][p], vram + off, sz);
+    update_swizzled_t4_atlas(g_obj_t4[eng][p], g_obj_t4_row_hash[eng][p], vram + off, sz, NULL);
 }
 
 static void ensure_obj_t8_page(int eng, int p)
@@ -250,7 +267,7 @@ static void ensure_obj_t8_page(int eng, int p)
     uint32_t off = (uint32_t)p * 65536u;
     if (off >= vram_sz) return;
     uint32_t sz = (vram_sz - off) < 65536u ? (vram_sz - off) : 65536u;
-    update_swizzled_t8_atlas(g_obj_t8[eng][p], g_obj_t8_row_hash[eng][p], vram + off, sz);
+    update_swizzled_t8_atlas(g_obj_t8[eng][p], g_obj_t8_row_hash[eng][p], vram + off, sz, NULL);
 }
 
 void ge_2d_init(void)
@@ -269,6 +286,141 @@ void ge_2d_init(void)
     g_pltt_hash = 0;
     memset(g_extpltt_hash, 0, sizeof(g_extpltt_hash));
     g_obj_extpltt_hash[0] = g_obj_extpltt_hash[1] = 0;
+}
+
+/* The visible tiles of one BG layer on a grid of screen columns/rows, gathered first and drawn sorted by
+ * character page and palette. Every tile is one word: screen entry | column << 16 | row << 24. */
+#define TILE_LAYER_MAX 2048
+typedef struct {
+    int eng, is_8bpp, page_base;
+    uint32_t sub_tiles;       /* first tile inside page_base */
+    int ext_slot;             /* extended palette slot, or -1 */
+    int has_pals;
+    int n;
+    const uint32_t *used[2];  /* visible-tile maps of the two pages in reach, NULL until needed */
+    uint16_t count[32];       /* per (page << 4 | palette) */
+    uint32_t tile[TILE_LAYER_MAX];
+} TileLayer;
+static TileLayer g_layer;
+
+static void tile_layer_begin(TileLayer *l, int eng, int is_8bpp, int page_base, uint32_t sub_tiles, int ext_slot)
+{
+    l->eng = eng;
+    l->is_8bpp = is_8bpp;
+    l->page_base = page_base;
+    l->sub_tiles = sub_tiles;
+    l->ext_slot = ext_slot;
+    l->has_pals = !is_8bpp || ext_slot >= 0;
+    l->n = 0;
+    l->used[0] = l->used[1] = NULL;
+    memset(l->count, 0, sizeof(l->count));
+}
+
+static __attribute__((noinline)) const uint32_t *tile_layer_page(TileLayer *l, uint32_t pgd)
+{
+    static const uint32_t none[32];
+    int p = l->page_base + (int)pgd;
+    if (p >= (l->is_8bpp ? BG_T8_PAGES : BG_T4_PAGES)) {
+        l->used[pgd] = none;
+    } else if (l->is_8bpp) {
+        ensure_bg_t8_page(l->eng, p);
+        l->used[pgd] = g_bg_t8_used[l->eng][p];
+    } else {
+        ensure_bg_t4_page(l->eng, p);
+        l->used[pgd] = g_bg_t4_used[l->eng][p];
+    }
+    return l->used[pgd];
+}
+
+static inline __attribute__((always_inline)) void tile_layer_add(TileLayer *l, uint32_t entry, int col, int row)
+{
+    uint32_t t = (entry & 0x3FFu) + l->sub_tiles;
+    uint32_t pgd = t >> 10;
+    if (pgd > 1u) pgd = 1u;
+    const uint32_t *used = l->used[pgd];
+    if (!used) used = tile_layer_page(l, pgd);
+    if (!((used[(t >> 5) & 31u] >> (t & 31u)) & 1u) || l->n >= TILE_LAYER_MAX) return;
+    l->count[(pgd << 4) | (l->has_pals ? entry >> 12 : 0u)]++;
+    l->tile[l->n++] = entry | ((uint32_t)col << 16) | ((uint32_t)row << 24);
+}
+
+/* xs/ys: screen edges of the columns and rows. Vertices are { u, v, x, y, z } shorts, 5 words per sprite. */
+static void tile_layer_draw(TileLayer *l, const int16_t *xs, const int16_t *ys)
+{
+    if (l->n == 0) return;
+    uint32_t *verts = (uint32_t *)ge_alloc_verts((unsigned int)l->n * 20u);
+    if (!verts) return;
+    uint32_t *cur[32];
+    uint32_t *next = verts;
+    for (int b = 0; b < 32; b++) {
+        cur[b] = next;
+        next += (uint32_t)l->count[b] * 5u;
+    }
+    uint32_t sub_tiles = l->sub_tiles;
+    int has_pals = l->has_pals;
+    for (const uint32_t *p = l->tile, *end = p + l->n; p < end; p++) {
+        uint32_t e = *p;
+        uint32_t t = (e & 0x3FFu) + sub_tiles;
+        uint32_t pgd = t >> 10;
+        if (pgd > 1u) pgd = 1u;
+        uint32_t b = (pgd << 4) | (has_pals ? (e >> 12) & 15u : 0u);
+        uint32_t u0 = (t & 31u) * 8u, v0 = ((t >> 5) & 31u) * 8u, u1 = u0 + 8u, v1 = v0 + 8u;
+        if (e & 0x0400u) { uint32_t s = u0; u0 = u1; u1 = s; }
+        if (e & 0x0800u) { uint32_t s = v0; v0 = v1; v1 = s; }
+        const int16_t *x = &xs[(e >> 16) & 0xFFu], *y = &ys[e >> 24];
+        uint32_t *o = cur[b];
+        cur[b] = o + 5;
+        o[0] = u0 | (v0 << 16);
+        o[1] = (uint16_t)x[0] | ((uint32_t)(uint16_t)y[0] << 16);
+        o[2] = u1 << 16;
+        o[3] = v1 | ((uint32_t)(uint16_t)x[1] << 16);
+        o[4] = (uint16_t)y[1];
+    }
+
+    int eng = l->eng;
+    next = verts;
+    for (int pgd = 0; pgd <= 1; pgd++) {
+        int page = l->page_base + pgd;
+        int page_bound = 0;
+        for (int pal = 0; pal < 16; pal++) {
+            int cnt = l->count[(pgd << 4) | pal];
+            if (cnt == 0) continue;
+            if (!page_bound) {
+                page_bound = 1;
+                if (!l->is_8bpp) {
+                    sceGuTexMode(GU_PSM_T4, 0, 0, GU_TRUE);
+                    sceGuTexImage(0, 256, 256, 256, g_bg_t4[eng][page]);
+                    sceGuClutLoad(256 / 8, g_clut_bg_t4[eng]);
+                } else {
+                    sceGuTexMode(GU_PSM_T8, 0, 0, GU_TRUE);
+                    sceGuTexImage(0, 256, 256, 256, g_bg_t8[eng][page]);
+                    if (l->ext_slot < 0) {
+                        sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
+                        sceGuClutLoad(256 / 8, g_clut_bg_t8[eng]);
+                    }
+                }
+            }
+            if (!l->is_8bpp) {
+                sceGuClutMode(GU_PSM_5551, 0, 0x0F, pal);
+            } else if (l->ext_slot >= 0) {
+                sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
+                sceGuClutLoad(256 / 8, g_clut_bg_ext[eng][l->ext_slot][pal]);
+            }
+            sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D, cnt * 2, NULL, next);
+            next += cnt * 5;
+        }
+    }
+}
+
+/* The 4 screen entries of a level tile, or NULL */
+static inline const uint16_t *terrain_cells(const PspLevelTerrain *terrain, int wx, int wy)
+{
+    const uint16_t *chunk = terrain->chunks[terrain->chunk_table[(wy >> 8) * 32 + (wx >> 8)]];
+    if (!chunk) return NULL;
+    uint32_t t = chunk[((wy >> 4) & 15) * 16 + ((wx >> 4) & 15)];
+    if (t >= terrain->tile_count) return NULL;
+    if (terrain->tile_frame[t] != terrain->frame) psp_level_resolve_tile(t);
+    return &terrain->tile_cells[t * 4u];
 }
 
 /* Render a DS Text BG layer (4bpp or 8bpp, 256/512 wrapping, or wide LevelLayer terrain). */
@@ -335,125 +487,37 @@ static void draw_text_bg(int eng, int bg, uint32_t dispcnt, uint16_t bgcnt,
     for (int ry = 0; ry <= tile_rows; ry++)
         row_y[ry] = (int16_t)((float)((first_ty + ry) * 8 - base_sy) * sy + (float)dst_y + 0.5f);
 
-    /* Single-pass gather + O(N) bucket count (bucket = (pgd << 4) | pal, max 32 buckets) */
-    uint16_t entries[1600];
-    uint8_t  tile_col[1600], tile_row[1600], tile_bkt[1600];
-    int bkt_cnt[32];
-    memset(bkt_cnt, 0, sizeof(bkt_cnt));
-    int ntiles = 0;
-    int has_pals = (!is_8bpp || use_ext_pltt);
+    TileLayer *l = &g_layer;
+    tile_layer_begin(l, eng, is_8bpp, char_page_base, char_sub_tiles, use_ext_pltt ? ext_slot : -1);
+    int rx0 = 0, rx1 = tile_cols;
+    while (rx0 < rx1 && col_x[rx0 + 1] <= dst_x) rx0++;
+    while (rx1 > rx0 && col_x[rx1 - 1] >= dst_x + dst_w) rx1--;
 
-    for (int ry = 0; ry < tile_rows && ntiles < 1600; ry++) {
+    for (int ry = 0; ry < tile_rows; ry++) {
         if (row_y[ry + 1] <= dst_y || row_y[ry] >= dst_y + dst_h) continue;
         int ty = first_ty + ry;
-        for (int rx = 0; rx < tile_cols && ntiles < 1600; rx++) {
-            if (col_x[rx + 1] <= dst_x || col_x[rx] >= dst_x + dst_w) continue;
-            int tx = first_tx + rx;
-
-            uint16_t entry = 0;
-            if (use_wide_terrain) {
-                int wx = (tx * 8) & terrain->loop_mask;
-                int wy = ty * 8;
-                if (wx < 0 || wy < 0 || wx >= 32 * 256 || wy >= 16 * 256)
-                    continue;
-                uint8_t chunk_id = terrain->chunk_table[(wy >> 8) * 32 + (wx >> 8)];
-                const uint16_t *chunk = terrain->chunks[chunk_id];
-                if (!chunk) continue;
-                uint16_t tnum = chunk[((wy >> 4) & 15) * 16 + ((wx >> 4) & 15)];
-                if (tnum >= terrain->tile_count) continue;
-                int sub = (((wy >> 3) & 1) << 1) | ((wx >> 3) & 1);
-                entry = terrain->tile_cells[tnum * 4 + sub];
-            } else {
-                int mtx = tx & (map_w_tiles - 1);
-                int mty = ty & (map_h_tiles - 1);
-                int block = ((mtx >> 5) & 1) + (((mty >> 5) & 1) * (map_w_tiles > 32 ? 2 : 1));
-                uint32_t moff = scr_base + (uint32_t)block * 2048u + (uint32_t)((mty & 31) * 32 + (mtx & 31)) * 2u;
+        if (use_wide_terrain) {
+            int wy = ty * 8;
+            if (wy < 0 || wy >= 16 * 256) continue;
+            for (int rx = rx0; rx < rx1; rx++) {
+                int wx = ((first_tx + rx) * 8) & terrain->loop_mask;
+                if (wx < 0 || wx >= 32 * 256) continue;
+                const uint16_t *cells = terrain_cells(terrain, wx, wy);
+                if (cells) tile_layer_add(l, cells[(((wy >> 3) & 1) << 1) | ((wx >> 3) & 1)], rx, ry);
+            }
+        } else {
+            int mty = ty & (map_h_tiles - 1);
+            uint32_t row_off = scr_base + (uint32_t)(((mty >> 5) & 1) * (map_w_tiles > 32 ? 2 : 1)) * 2048u
+                             + (uint32_t)(mty & 31) * 64u;
+            for (int rx = rx0; rx < rx1; rx++) {
+                int mtx = (first_tx + rx) & (map_w_tiles - 1);
+                uint32_t moff = row_off + (uint32_t)(mtx >> 5) * 2048u + (uint32_t)(mtx & 31) * 2u;
                 if (moff + 2u > vram_sz) continue;
-                entry = *(const uint16_t *)(vram + moff);
+                tile_layer_add(l, *(const uint16_t *)(vram + moff), rx, ry);
             }
-
-            uint32_t pgd = ((entry & 0x3FFu) + char_sub_tiles) >> 10;
-            if (pgd > 1u) pgd = 1u;
-            uint32_t pal = has_pals ? ((entry >> 12) & 15u) : 0u;
-            uint8_t bkt = (uint8_t)((pgd << 4) | pal);
-            entries[ntiles] = entry;
-            tile_col[ntiles] = (uint8_t)rx;
-            tile_row[ntiles] = (uint8_t)ry;
-            tile_bkt[ntiles] = bkt;
-            bkt_cnt[bkt]++;
-            ntiles++;
         }
     }
-    if (ntiles == 0) return;
-
-    /* Allocate ONE contiguous vertex buffer for the whole BG and scatter in 1 O(N) pass! */
-    GeVtx2DTex *all_v = (GeVtx2DTex *)ge_alloc_verts((unsigned int)(ntiles * 2 * sizeof(GeVtx2DTex)));
-    if (!all_v) return;
-
-    int bkt_off[32], bkt_cur[32];
-    int total = 0;
-    for (int b = 0; b < 32; b++) {
-        bkt_off[b] = total;
-        bkt_cur[b] = total;
-        total += bkt_cnt[b];
-    }
-
-    for (int i = 0; i < ntiles; i++) {
-        uint8_t b = tile_bkt[i];
-        int slot_idx = bkt_cur[b]++;
-        uint16_t e = entries[i];
-        uint32_t tile = ((e & 0x3FFu) + char_sub_tiles) & 1023u;
-        int16_t u0 = (int16_t)((tile & 31u) * 8u);
-        int16_t v0 = (int16_t)((tile >> 5) * 8u);
-        int16_t u1 = (int16_t)(u0 + 8);
-        int16_t v1 = (int16_t)(v0 + 8);
-        if (e & 0x0400u) { int16_t t = u0; u0 = u1; u1 = t; }
-        if (e & 0x0800u) { int16_t t = v0; v0 = v1; v1 = t; }
-
-        int rx = tile_col[i], ry = tile_row[i];
-        GeVtx2DTex *v = &all_v[slot_idx * 2];
-        v[0].u = u0; v[0].v = v0; v[0].color = 0xFFFFFFFFu;
-        v[0].x = col_x[rx]; v[0].y = row_y[ry]; v[0].z = 0;
-        v[1].u = u1; v[1].v = v1; v[1].color = 0xFFFFFFFFu;
-        v[1].x = col_x[rx + 1]; v[1].y = row_y[ry + 1]; v[1].z = 0;
-    }
-
-    /* Emit 1 batched GU_SPRITES draw per non-empty bucket! */
-    for (int pgd = 0; pgd <= 1; pgd++) {
-        int cur_page = char_page_base + pgd;
-        if (is_8bpp && cur_page >= BG_T8_PAGES) break;
-        if (!is_8bpp && cur_page >= BG_T4_PAGES) break;
-        int page_bound = 0;
-        for (int pal = 0; pal < 16; pal++) {
-            int b = (pgd << 4) | pal;
-            if (bkt_cnt[b] == 0) continue;
-            if (!page_bound) {
-                if (!is_8bpp) {
-                    ensure_bg_t4_page(eng, cur_page);
-                    sceGuTexMode(GU_PSM_T4, 0, 0, GU_TRUE);
-                    sceGuTexImage(0, 256, 256, 256, g_bg_t4[eng][cur_page]);
-                    sceGuClutLoad(256 / 8, g_clut_bg_t4[eng]);
-                } else {
-                    ensure_bg_t8_page(eng, cur_page);
-                    sceGuTexMode(GU_PSM_T8, 0, 0, GU_TRUE);
-                    sceGuTexImage(0, 256, 256, 256, g_bg_t8[eng][cur_page]);
-                    if (!use_ext_pltt) {
-                        sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
-                        sceGuClutLoad(256 / 8, g_clut_bg_t8[eng]);
-                    }
-                }
-                page_bound = 1;
-            }
-            if (!is_8bpp) {
-                sceGuClutMode(GU_PSM_5551, 0, 0x0F, pal);
-            } else if (use_ext_pltt) {
-                sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
-                sceGuClutLoad(256 / 8, g_clut_bg_ext[eng][ext_slot][pal]);
-            }
-            sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
-                           bkt_cnt[b] * 2, NULL, &all_v[bkt_off[b] * 2]);
-        }
-    }
+    tile_layer_draw(l, col_x, row_y);
 }
 
 /* Render DS Affine / Extended BG (BG2 or BG3 in Modes 1..5):
@@ -656,7 +720,53 @@ static void draw_affine_ext_bg(int eng, int bg, uint32_t dispcnt, uint16_t bgcnt
     if (use_ext_pltt)
         ensure_bg_extpltt_slot(eng, ext_slot);
 
-    /* Single-pass gather + O(N) bucket count */
+    if (axis_aligned) {
+        int ncols = tx1 - tx0;
+        int nrows = ty1 - ty0;
+        int16_t gx[130], gy[130];
+        float step_x = 8.0f * ipa * sx;
+        float step_y = 8.0f * ipd * sy;
+        float base_x = (((float)(tx0 * 8) - frx) * ipa + shift_x) * sx + (float)dst_x + 0.5f;
+        float base_y = (((float)(ty0 * 8) - fry) * ipd) * sy + (float)dst_y + 0.5f;
+        if (ncols > 128) ncols = 128;
+        if (nrows > 128) nrows = 128;
+        for (int c = 0; c <= ncols; c++) gx[c] = (int16_t)(base_x + (float)c * step_x);
+        for (int r = 0; r <= nrows; r++) gy[r] = (int16_t)(base_y + (float)r * step_y);
+
+        TileLayer *l = &g_layer;
+        tile_layer_begin(l, eng, 1, char_page_base, char_sub_tiles, use_ext_pltt ? ext_slot : -1);
+        for (int r = 0; r < nrows; r++) {
+            int ty = ty0 + r;
+            int mty = wrap ? (ty & (map_tiles - 1)) : ty;
+            for (int c = 0; c < ncols; c++) {
+                int tx = tx0 + c;
+                int mtx = wrap ? (tx & (map_tiles - 1)) : tx;
+                uint32_t entry;
+                if (use_wide_terrain) {
+                    int lx = tx * 8, ly = ty * 8;
+                    if (terrain->loop_mask != 0xFFFF) lx &= terrain->loop_mask;
+                    if (lx < 0 || ly < 0 || lx >= 8192 || ly >= 4096) continue;
+                    const uint16_t *cells = terrain_cells(terrain, lx, ly);
+                    if (!cells) continue;
+                    entry = cells[(((ly >> 3) & 1) << 1) | ((lx >> 3) & 1)];
+                    if (entry == 0) continue;
+                } else if (is_extended) {
+                    uint32_t moff = scr_base + (uint32_t)(mty * map_tiles + mtx) * 2u;
+                    if (moff + 2u > vram_sz) continue;
+                    entry = *(const uint16_t *)(vram + moff);
+                } else {
+                    uint32_t moff = scr_base + (uint32_t)(mty * map_tiles + mtx);
+                    if (moff + 1u > vram_sz) continue;
+                    entry = vram[moff];
+                }
+                tile_layer_add(l, entry, c, r);
+            }
+        }
+        tile_layer_draw(l, gx, gy);
+        return;
+    }
+
+    /* Rotated or skewed: single-pass gather + O(N) bucket count */
     uint16_t entries[2048];
     int16_t  tile_tx[2048], tile_ty[2048];
     uint8_t  tile_bkt[2048];
@@ -673,11 +783,9 @@ static void draw_affine_ext_bg(int eng, int bg, uint32_t dispcnt, uint16_t bgcnt
                 int ly = ty * 8;
                 if (terrain->loop_mask != 0xFFFF) lx &= terrain->loop_mask;
                 if (lx < 0 || ly < 0 || lx >= 8192 || ly >= 4096) continue;
-                uint8_t ch = terrain->chunk_table[((ly >> 8) << 5) + (lx >> 8)];
-                if (ch >= 256 || !terrain->chunks[ch]) continue;
-                uint16_t t = terrain->chunks[ch][((ly >> 4) & 15) * 16 + ((lx >> 4) & 15)];
-                if (t >= terrain->tile_count) continue;
-                entry = terrain->tile_cells[t * 4u + (((ly >> 3) & 1) * 2u) + ((lx >> 3) & 1)];
+                const uint16_t *cells = terrain_cells(terrain, lx, ly);
+                if (!cells) continue;
+                entry = cells[(((ly >> 3) & 1) << 1) | ((lx >> 3) & 1)];
                 if (entry == 0) continue;
             } else if (is_extended) {
                 int mtx = wrap ? (tx & (map_tiles - 1)) : tx;
@@ -712,67 +820,7 @@ static void draw_affine_ext_bg(int eng, int bg, uint32_t dispcnt, uint16_t bgcnt
         total += bkt_cnt[b];
     }
 
-    if (axis_aligned) {
-        /* Precompute screen X/Y grid edges ONCE (zero floorf in inner loop!) */
-        int ncols = tx1 - tx0;
-        int nrows = ty1 - ty0;
-        int16_t gx[130], gy[130];
-        float step_x = 8.0f * ipa * sx;
-        float step_y = 8.0f * ipd * sy;
-        float base_x = (((float)(tx0 * 8) - frx) * ipa + shift_x) * sx + (float)dst_x + 0.5f;
-        float base_y = (((float)(ty0 * 8) - fry) * ipd) * sy + (float)dst_y + 0.5f;
-        if (ncols > 128) ncols = 128;
-        if (nrows > 128) nrows = 128;
-        for (int c = 0; c <= ncols; c++) gx[c] = (int16_t)(base_x + (float)c * step_x);
-        for (int r = 0; r <= nrows; r++) gy[r] = (int16_t)(base_y + (float)r * step_y);
-
-        GeVtx2DTex *all_v = (GeVtx2DTex *)ge_alloc_verts((unsigned int)(ntiles * 2 * sizeof(GeVtx2DTex)));
-        if (!all_v) return;
-        for (int i = 0; i < ntiles; i++) {
-            int cx = tile_tx[i] - tx0;
-            int cy = tile_ty[i] - ty0;
-            if (cx < 0 || cx >= ncols || cy < 0 || cy >= nrows) continue;
-            int slot_idx = bkt_cur[tile_bkt[i]]++;
-            uint16_t e = entries[i];
-            uint32_t tile = ((e & 0x3FFu) + char_sub_tiles) & 1023u;
-            int16_t u0 = (int16_t)((tile & 31u) * 8u);
-            int16_t v0 = (int16_t)((tile >> 5) * 8u);
-            int16_t u1 = (int16_t)(u0 + 8);
-            int16_t v1 = (int16_t)(v0 + 8);
-            if (is_extended && (e & 0x0400u)) { int16_t t = u0; u0 = u1; u1 = t; }
-            if (is_extended && (e & 0x0800u)) { int16_t t = v0; v0 = v1; v1 = t; }
-
-            GeVtx2DTex *v = &all_v[slot_idx * 2];
-            v[0].u = u0; v[0].v = v0; v[0].color = 0xFFFFFFFFu; v[0].x = gx[cx];     v[0].y = gy[cy];     v[0].z = 0;
-            v[1].u = u1; v[1].v = v1; v[1].color = 0xFFFFFFFFu; v[1].x = gx[cx + 1]; v[1].y = gy[cy + 1]; v[1].z = 0;
-        }
-        for (int pgd = 0; pgd <= 1; pgd++) {
-            int cur_page = char_page_base + pgd;
-            if (cur_page >= BG_T8_PAGES) break;
-            int page_bound = 0;
-            for (int pal = 0; pal < 16; pal++) {
-                int b = (pgd << 4) | pal;
-                int cnt = bkt_cur[b] - bkt_off[b];
-                if (cnt <= 0) continue;
-                if (!page_bound) {
-                    ensure_bg_t8_page(eng, cur_page);
-                    sceGuTexMode(GU_PSM_T8, 0, 0, GU_TRUE);
-                    sceGuTexImage(0, 256, 256, 256, g_bg_t8[eng][cur_page]);
-                    if (!use_ext_pltt) {
-                        sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
-                        sceGuClutLoad(256 / 8, g_clut_bg_t8[eng]);
-                    }
-                    page_bound = 1;
-                }
-                if (use_ext_pltt) {
-                    sceGuClutMode(GU_PSM_5551, 0, 0xFF, 0);
-                    sceGuClutLoad(256 / 8, g_clut_bg_ext[eng][ext_slot][pal]);
-                }
-                sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
-                               cnt * 2, NULL, &all_v[bkt_off[b] * 2]);
-            }
-        }
-    } else {
+    {
         GeVtx2DAffine *all_v = (GeVtx2DAffine *)ge_alloc_verts((unsigned int)(ntiles * 6 * sizeof(GeVtx2DAffine)));
         if (!all_v) return;
         for (int i = 0; i < ntiles; i++) {

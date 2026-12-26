@@ -1,5 +1,5 @@
 /* Native PSP GE Core Renderer:
- *  - 16-bit GU_PSM_5650 double-buffered framebuffer (480x272) with dithering
+ *  - 16-bit GU_PSM_5650 triple-buffered framebuffer (480x272) with dithering
  *  - Double-buffered GE command lists (64-byte aligned, decoupled CPU + GE)
  *  - Double-buffered dynamic vertex arena in main RAM (vertices in RAM, never shared mid-frame)
  *  - 64-pixel-wide vertical striped clears (color + depth)
@@ -27,7 +27,11 @@ static uint8_t __attribute__((aligned(64))) g_vert_arena[2][VERT_ARENA_SIZE];
 static unsigned int g_vert_pos[2] = { 0, 0 };
 
 static int g_buf_idx = 0;
-static int g_draw_fb = 0; /* 0 -> FBP0_OFF, 1 -> FBP1_OFF */
+/* Three framebuffers: one on screen, one waiting for the next vblank and one being drawn. A frame that takes a little
+ * longer than a vblank then costs only that time, not a whole second vblank. */
+static const uintptr_t k_fb_off[3] = { FBP0_OFF, FBP1_OFF, FBP2_OFF };
+static int g_draw_fb = 0;
+static uint32_t g_flip_vcount = 0; /* vblank count when the last finished frame was queued for display */
 static int g_ge_ready = 0;
 static int g_ge_pending = 0;
 
@@ -42,8 +46,36 @@ static uint32_t g_acc_cpu_us = 0;
 static uint32_t g_acc_ge_us = 0;
 static uint32_t g_acc_n = 0;
 extern uint32_t g_prof_3d_us;
-static uint32_t g_prof_game_us = 0;
+static int g_osd_valid = 0;
 static uint32_t g_prof_after_swap_us = 0;
+
+/* PSPLink sessions only (host0:): per-frame times, read from the PC to compare two builds frame by frame. */
+#define FRAME_LOG_LEN 16384u
+typedef struct { uint16_t work_us4, draw_us4, scene, vblanks; } FrameLogEntry; /* times in units of 4 us */
+FrameLogEntry *g_frame_log = NULL;
+static uint32_t g_frame_log_vcount = 0;
+
+static int g_shot_wanted = 0;
+void psp_ge_request_shot(void) { g_shot_wanted = 1; }
+
+static void save_shot(uintptr_t fb_off)
+{
+    char path[300];
+    g_shot_wanted = 0;
+    snprintf(path, sizeof(path), "%sshot_%05u.raw", psp_base_dir(), (unsigned)psp_frame_count());
+    sceGuSync(0, 0);
+    SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return;
+    static uint8_t line[BUF_W * 2 * 16] __attribute__((aligned(64)));
+    const uint8_t *src = (const uint8_t *)sceGeEdramGetAddr() + fb_off + 0x40000000u;
+    for (int y = 0; y < SCR_H; y += 16, src += sizeof(line)) {
+        memcpy(line, src, sizeof(line));
+        sceIoWrite(fd, line, sizeof(line));
+    }
+    sceIoClose(fd);
+}
+
+static uint16_t us4(uint32_t us) { return (uint16_t)(us > 262140u ? 65535u : us / 4u); }
 
 /* Standard PSPSDK 4x4 Bayer dither matrix for 16-bit 5650 framebuffer */
 static const ScePspIMatrix4 g_dither_mtx = {
@@ -201,52 +233,50 @@ static const uint8_t k_font5x7[96][5] = {
     {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x08,0x04,0x08,0x10,0x08},{0x00,0x00,0x00,0x00,0x00},
 };
 
-void ge_osd_printf(int x, int y, uint32_t abgr_color, const char *fmt, ...)
+/* The OSD text only changes twice a second, so its vertices are kept: one sprite per vertical run of pixels.
+ * Three buffers, because the GE may still be reading the last two. */
+#define OSD_MAX_V 2048
+static GeVtx2DCol g_osd_v[3][OSD_MAX_V] __attribute__((aligned(64)));
+static int g_osd_buf = 0, g_osd_nv = 0;
+
+static void osd_build(int x, int y, uint32_t abgr_color, const char *fmt, ...)
 {
     char buf[128];
     va_list ap;
     va_start(ap, fmt);
     int len = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= 0) return;
+    if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
 
-    /* Count lit pixels to allocate one batched GU_SPRITES array */
-    int max_px = len * 35;
-    GeVtx2DCol *v = (GeVtx2DCol *)ge_alloc_verts((unsigned int)(max_px * 2 * sizeof(GeVtx2DCol)));
-    if (!v) return;
-
+    g_osd_buf = (g_osd_buf + 1) % 3;
+    GeVtx2DCol *v = g_osd_v[g_osd_buf];
     int nv = 0;
-    int cx = x;
-    for (int i = 0; i < len; i++) {
+    for (int i = 0; i < len; i++, x += 6) {
         int ch = (unsigned char)buf[i] - 32;
-        if (ch >= 0 && ch < 96) {
-            const uint8_t *col = k_font5x7[ch];
-            for (int c = 0; c < 5; c++) {
-                uint8_t bits = col[c];
-                for (int r = 0; r < 7; r++) {
-                    if (bits & (1u << r)) {
-                        v[nv].color = abgr_color;
-                        v[nv].x = (int16_t)(cx + c);
-                        v[nv].y = (int16_t)(y + r);
-                        v[nv].z = 0;
-                        nv++;
-                        v[nv].color = abgr_color;
-                        v[nv].x = (int16_t)(cx + c + 1);
-                        v[nv].y = (int16_t)(y + r + 1);
-                        v[nv].z = 0;
-                        nv++;
-                    }
-                }
+        if (ch < 0 || ch >= 96) continue;
+        for (int c = 0; c < 5; c++) {
+            uint32_t bits = k_font5x7[ch][c];
+            for (int r = 0; r < 7; r++) {
+                if (!(bits & (1u << r))) continue;
+                int r0 = r;
+                while (r < 7 && (bits & (1u << r))) r++;
+                if (nv + 2 > OSD_MAX_V) break;
+                v[nv++] = (GeVtx2DCol){ abgr_color, (int16_t)(x + c), (int16_t)(y + r0), 0 };
+                v[nv++] = (GeVtx2DCol){ abgr_color, (int16_t)(x + c + 1), (int16_t)(y + r), 0 };
             }
         }
-        cx += 6;
     }
-    if (nv > 0) {
-        sceGuDisable(GU_TEXTURE_2D);
-        sceGuDisable(GU_BLEND);
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, nv, NULL, v);
-    }
+    g_osd_nv = nv;
+    sceKernelDcacheWritebackRange(v, (unsigned int)nv * sizeof(GeVtx2DCol) + 63u);
+}
+
+static void osd_draw(void)
+{
+    if (g_osd_nv == 0) return;
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDisable(GU_BLEND);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, g_osd_nv, NULL, g_osd_v[g_osd_buf]);
 }
 
 void psp_ge_init(void)
@@ -276,19 +306,40 @@ void psp_ge_init(void)
     sceGuFinish();
     sceGuSync(0, 0);
 
+    /* Clear all 5650 framebuffers to black so leftover boot debug-screen VRAM never flashes. */
+    g_buf_idx = 0;
+    g_vert_pos[0] = 0;
+    sceGuStart(GU_SEND, g_list[0]);
+    sceGuDrawBufferList(GU_PSM_5650, (void *)FBP1_OFF, BUF_W);
+    ge_striped_clear(0xFF000000u, 65535, 1, 0);
+    sceGuDrawBufferList(GU_PSM_5650, (void *)FBP2_OFF, BUF_W);
+    ge_striped_clear(0xFF000000u, 65535, 1, 0);
+    sceGuDrawBufferList(GU_PSM_5650, (void *)FBP0_OFF, BUF_W);
+    ge_striped_clear(0xFF000000u, 65535, 1, 1);
+    int init_lb = sceGuFinish();
+    if (g_vert_pos[0] > 0)
+        sceKernelDcacheWritebackRange(g_vert_arena[0], (g_vert_pos[0] + 63u) & ~63u);
+    if (init_lb > 0)
+        sceKernelDcacheWritebackRange(g_list[0], ((unsigned int)init_lb + 63u) & ~63u);
+    sceGuSendList(GU_TAIL, g_list[0], NULL);
+    sceGuSync(0, 0);
+    g_vert_pos[0] = 0;
+
     sceDisplayWaitVblankStart();
     sceGuDisplay(GU_TRUE);
 
     ge_2d_init();
     ge_3d_init();
+    if (strncmp(psp_base_dir(), "host", 4) == 0)
+        g_frame_log = (FrameLogEntry *)calloc(FRAME_LOG_LEN, sizeof(FrameLogEntry));
 
     g_buf_idx = 0;
-    g_draw_fb = 0;
+    g_draw_fb = 2; /* 1 is on screen */
     g_ge_pending = 0;
     g_ge_ready = 1;
     g_last_frame_us = sceKernelGetSystemTimeLow();
     g_fps_win_us = g_last_frame_us;
-    psp_log("GE: initialized 480x272 GU_PSM_5650 double-buffered + dither + 64px striped clears\n");
+    psp_log("GE: initialized 480x272 GU_PSM_5650 triple-buffered + dither + 64px striped clears\n");
 }
 
 void psp_ge_shutdown(void)
@@ -306,8 +357,6 @@ void psp_ge_render_frame(void)
         return;
 
     uint32_t t_start = sceKernelGetSystemTimeLow();
-    if (g_prof_after_swap_us != 0)
-        g_prof_game_us = t_start - g_prof_after_swap_us;
     g_prof_3d_us = 0;
     const PspScreenState *st = psp_screen_state();
 
@@ -316,8 +365,8 @@ void psp_ge_render_frame(void)
 
     /* True decoupled double-buffered command list:
      * Record frame N completely into g_list[g_buf_idx] (GU_SEND) targeting back buffer g_draw_fb
-     * WHILE the GE finishes rendering frame N-1 from g_list[1-g_buf_idx] into 1-g_draw_fb! */
-    uintptr_t draw_off = g_draw_fb ? FBP1_OFF : FBP0_OFF;
+     * WHILE the GE finishes rendering frame N-1 from g_list[1-g_buf_idx] into the previous framebuffer! */
+    uintptr_t draw_off = k_fb_off[g_draw_fb];
     sceGuStart(GU_SEND, g_list[g_buf_idx]);
     sceGuDrawBufferList(GU_PSM_5650, (void *)draw_off, BUF_W);
     sceGuDepthBuffer((void *)ZBP_OFF, BUF_W);
@@ -384,18 +433,25 @@ void psp_ge_render_frame(void)
         sceGuDisable(GU_ALPHA_TEST);
         sceGuDisable(GU_DEPTH_TEST);
         ge_draw_rect(2, SCR_H - 13, 276, SCR_H - 2, 0xA0000000u);
-        ge_osd_printf(5, SCR_H - 11, 0xFF00FF80u, "NSMB b%d %u.%ufps CPU:%u.%ums GE:%u.%ums %dMHz",
+        if (!g_osd_valid) {
+            g_osd_valid = 1;
+            osd_build(5, SCR_H - 11, 0xFF00FF80u, "NSMB b%d %u.%ufps CPU:%u.%ums GE:%u.%ums %dMHz",
                       NSMB_PSP_BUILD_NUM,
                       (unsigned)(g_fps_tenths / 10u), (unsigned)(g_fps_tenths % 10u),
                       (unsigned)(g_cpu_us_avg / 1000u), (unsigned)((g_cpu_us_avg / 100u) % 10u),
                       (unsigned)(g_ge_us_avg / 1000u), (unsigned)((g_ge_us_avg / 100u) % 10u),
                       psp_cpu_mhz());
+        }
+        osd_draw();
     }
 
     /* Flush vertex arena & command list written by CPU so PSP GE reads coherent RAM! */
     int list_bytes = sceGuFinish();
     if (g_vert_pos[g_buf_idx] > 0) {
-        sceKernelDcacheWritebackRange(g_vert_arena[g_buf_idx], (g_vert_pos[g_buf_idx] + 63u) & ~63u);
+        if (g_vert_pos[g_buf_idx] > 16384u) /* more than the whole cache */
+            sceKernelDcacheWritebackAll();
+        else
+            sceKernelDcacheWritebackRange(g_vert_arena[g_buf_idx], (g_vert_pos[g_buf_idx] + 63u) & ~63u);
     }
     if (list_bytes > 0) {
         sceKernelDcacheWritebackRange(g_list[g_buf_idx], ((unsigned int)list_bytes + 63u) & ~63u);
@@ -403,28 +459,44 @@ void psp_ge_render_frame(void)
 
     uint32_t t_submit = sceKernelGetSystemTimeLow();
 
-    /* Wait for PREVIOUS frame's GE list (if not already synced) to finish, flip it to display at VBlank,
+    /* Wait for PREVIOUS frame's GE list (if not already synced) to finish, queue it for the next VBlank,
      * then immediately enqueue THIS frame's command list asynchronously on the GE! */
     if (g_ge_pending == 1) {
         sceGuSync(0, 0);
     }
     uint32_t t_ge_done = sceKernelGetSystemTimeLow();
+    FrameLogEntry *fl = (g_frame_log && psp_frame_count() < FRAME_LOG_LEN) ? &g_frame_log[psp_frame_count()] : NULL;
+    if (fl) {
+        fl->work_us4 = us4(t_submit - g_prof_after_swap_us);
+        fl->draw_us4 = us4(t_submit - t_start);
+        fl->scene = st->scene;
+    }
 
-    sceDisplayWaitVblankStart();
+    /* The frame queued last time must be on screen first: then the one before it is free to draw into. */
+    if (g_ge_pending == 0 || sceDisplayGetVcount() == g_flip_vcount)
+        sceDisplayWaitVblankStart();
     if (g_ge_pending != 0) {
-        uintptr_t disp_off = (g_draw_fb ^ 1) ? FBP1_OFF : FBP0_OFF;
-        sceDisplaySetFrameBuf((void *)((uintptr_t)sceGeEdramGetAddr() + disp_off),
-                              BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_IMMEDIATE);
+        sceDisplaySetFrameBuf((void *)((uintptr_t)sceGeEdramGetAddr() + k_fb_off[(g_draw_fb + 2) % 3]),
+                              BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+        g_flip_vcount = sceDisplayGetVcount();
+    }
+
+    if (fl) {
+        uint32_t vc = sceDisplayGetVcount();
+        fl->vblanks = (uint16_t)(vc - g_frame_log_vcount);
+        g_frame_log_vcount = vc;
     }
 
     sceGuSendList(GU_TAIL, g_list[g_buf_idx], NULL);
+    if (g_shot_wanted)
+        save_shot(draw_off);
 
     g_buf_idx ^= 1;
-    g_draw_fb ^= 1;
+    g_draw_fb = (g_draw_fb + 1) % 3;
     g_ge_pending = 1;
 
     /* Update rolling profiler stats */
-    uint32_t cpu_us = t_submit - t_start;
+    uint32_t cpu_us = t_submit - g_prof_after_swap_us; /* everything: game, sound and drawing */
     uint32_t ge_us  = t_ge_done - t_submit;
     g_acc_cpu_us += cpu_us;
     g_acc_ge_us  += ge_us;
@@ -440,6 +512,7 @@ void psp_ge_render_frame(void)
             g_cpu_us_avg = g_acc_cpu_us / g_acc_n;
             g_ge_us_avg  = g_acc_ge_us / g_acc_n;
         }
+        g_osd_valid = 0;
         g_fps_win_us = now;
         g_fps_frames = 0;
         g_acc_cpu_us = 0;

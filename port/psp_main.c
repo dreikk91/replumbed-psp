@@ -35,6 +35,7 @@ static int g_cpu_mhz = 333;
 static volatile uint32_t g_frame_counter = 0;
 static SceUID g_log_sema = -1;
 static int g_screen_lines = 0;
+static volatile int g_debug_screen_active = 0;
 
 const char *psp_base_dir(void) { return g_base_dir; }
 int psp_is_ppsspp(void) { return g_is_ppsspp; }
@@ -95,7 +96,7 @@ void psp_log(const char *fmt, ...)
     if (g_log_sema >= 0)
         sceKernelWaitSema(g_log_sema, 1, NULL);
     log_write_raw(line, total);
-    if (g_screen_lines < 28) {
+    if (g_debug_screen_active && g_screen_lines < 28) {
         pspDebugScreenPrintf("%s", line);
         g_screen_lines++;
     }
@@ -117,8 +118,14 @@ static int measure_real_cpu_mhz(void)
         g_is_ppsspp = 1;
         return 333;
     }
-    /* At 333 MHz, 2M volatile add-loop iterations take ~30000 us (~5 cycles/iter). */
-    int mhz = (int)((10000000u + dt / 2u) / dt);
+    /* 100 dependent additions take exactly 100 cycles (102 with the loop). The loop above cannot be used for this:
+     * its load/store stalls cost ~9 cycles per pass, which made 333 MHz read as 183. */
+    uint32_t n = 20000, x = 0;
+    t0 = sceKernelGetSystemTimeLow();
+    __asm__ volatile(".set push\n.set noreorder\n1:\n.rept 100\naddiu %1, %1, 1\n.endr\n"
+                     "addiu %0, %0, -1\nbnez %0, 1b\nnop\n.set pop\n" : "+r"(n), "+r"(x));
+    dt = sceKernelGetSystemTimeLow() - t0;
+    int mhz = (int)((20000u * 103u + dt / 2u) / dt);
     return mhz > 0 ? mhz : 333;
 }
 
@@ -195,6 +202,7 @@ int main(int argc, char **argv)
     scePowerSetClockFrequency(333, 333, 166);
 
     pspDebugScreenInit();
+    g_debug_screen_active = 1;
     init_base_dir(argc > 0 ? argv[0] : NULL);
 
     /* Rotate previous log and start fresh crash-safe log. */
@@ -234,6 +242,12 @@ int main(int argc, char **argv)
     psp_sys_snapshot_initial_data();
     psp_save_init(g_base_dir);
     psp_gx3d_init();
+
+    /* Stop debug-screen VRAM writes before GE claims FBP0/FBP1 (prevents console text bleed-through). */
+    if (g_log_sema >= 0) sceKernelWaitSema(g_log_sema, 1, NULL);
+    g_debug_screen_active = 0;
+    if (g_log_sema >= 0) sceKernelSignalSema(g_log_sema, 1);
+
     psp_ge_init();
     psp_audio_init();
     psp_screen_init();
