@@ -39,12 +39,19 @@ python tools/build_psp.py --prx-only   # build/psp/replumbed.prx, for PSPLink
 Copy the `NSMB` folder to `ms0:/PSP/GAME/` and put your ROM next to `EBOOT.PBP` as `nsmb.nds`.
 The save is written to `SAVES/nsmb.sav` in the same folder, the log to `nsmb_psp.log`.
 
+## Automated runs
+
+- `tools/bot_tour.txt`: copy it as `bot.txt` next to `EBOOT.PBP`, and a bot plays through levels of all worlds.
+- `tools/convert_tas.py` converts a TAS movie (`.bk2`, `.dsm`) to `tas.bin`, played back if it is next to `EBOOT.PBP`.
+
+Both start from a blank save in memory and leave yours alone (except a movie converted with `--keep-save`). SELECT+START stops them.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `port/` | The PSP side: 3D (`ds_gx3d`, `ds_gxlist`, `ge_3d`), 2D (`ge_2d`), sound, input, files, saves |
-| `tools/` | Build, override generator, PPSSPP runner |
+| `tools/` | Build, override generator, PPSSPP runner, TAS converter |
 | `replumbed/` | Upstream, as a git submodule at a fixed commit. It is never modified: `tools/gen_overrides.py` writes patched copies of a few files to `build/` |
 
 To move to a newer upstream: `git -C replumbed checkout <tag>`, rebuild, test, then commit the `replumbed` entry.

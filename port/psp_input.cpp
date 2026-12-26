@@ -261,6 +261,60 @@ void psp_input_poll(void)
     memset(&pad, 0, sizeof(pad));
     sceCtrlPeekBufferPositive(&pad, 1);
 
+    if (psp_tas_active()) {
+        uint32_t b = pad.Buttons;
+        uint32_t pressed = b & ~g_prev_buttons;
+        g_prev_buttons = b;
+        if ((b & PSP_CTRL_SELECT) && (pressed & PSP_CTRL_RTRIGGER))
+            g_osd_enabled ^= 1;
+        if ((b & (PSP_CTRL_SELECT | PSP_CTRL_START)) == (PSP_CTRL_SELECT | PSP_CTRL_START)) {
+            psp_tas_stop();
+        } else {
+            psp_tas_pre_poll();
+            uint16_t ds = 0;
+            int tx = 0, ty = 0, td = 0;
+            if (psp_tas_poll(&ds, &tx, &ty, &td)) {
+                uint16_t inv = (uint16_t)((~ds) & PAD_ALL_MASK);
+                g_keyinput = inv & 0x03FFu;
+                g_xy_buf = inv & 0x2C00u;
+                g_cursor_x = (float)tx;
+                g_cursor_y = (float)ty;
+                g_touch_down = td;
+                g_cursor_visible = td;
+                if (g_tp_ring && g_tp_count > 0) {
+                    g_tp_latest = (g_tp_latest + 1) % (int32_t)g_tp_count;
+                    TPData *d = &g_tp_ring[g_tp_latest];
+                    d->x = td ? (uint16_t)(tx << 4) : 0;
+                    d->y = td ? (uint16_t)(ty << 4) : 0;
+                    d->touch = (uint16_t)(td ? 1 : 0);
+                    d->validity = 0;
+                }
+                return;
+            }
+        }
+    }
+
+    if (psp_bot_active()) {
+        uint32_t b = pad.Buttons;
+        uint32_t pressed = b & ~g_prev_buttons;
+        g_prev_buttons = b;
+        if ((b & PSP_CTRL_SELECT) && (pressed & PSP_CTRL_RTRIGGER))
+            g_osd_enabled ^= 1;
+        if ((b & (PSP_CTRL_SELECT | PSP_CTRL_START)) == (PSP_CTRL_SELECT | PSP_CTRL_START)) {
+            psp_bot_stop();
+        } else {
+            uint16_t ds = 0;
+            if (psp_bot_poll(&ds)) {
+                uint16_t inv = (uint16_t)((~ds) & PAD_ALL_MASK);
+                g_keyinput = inv & 0x03FFu;
+                g_xy_buf = inv & 0x2C00u;
+                g_touch_down = 0;
+                g_cursor_visible = 0;
+                return;
+            }
+        }
+    }
+
     pad.Buttons |= scripted_buttons();
     apply_pad(pad);
     log_first_presses(pad);

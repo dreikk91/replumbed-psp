@@ -119,6 +119,26 @@ typedef struct {
 int psp_level_read_terrain(PspLevelTerrain *out);
 void psp_level_resolve_tile(uint32_t t);
 
+/* Frame-locked DS TAS movie player (psp_tas.cpp) */
+void psp_tas_init(const char *base_dir);
+int  psp_tas_active(void);
+int  psp_tas_force_43(void);
+int  psp_tas_blank_save(void);
+uint32_t psp_tas_frame(void);
+void psp_tas_stop(void);
+void psp_tas_on_scene(uint16_t scene_id, int is_level_start);
+void psp_tas_pre_poll(void);
+int  psp_tas_poll(uint16_t *ds_buttons, int *tx, int *ty, int *touch_down);
+void psp_tas_get_rtc(int *year, int *month, int *day, int *hour, int *min, int *sec);
+
+/* Live reactive Mario AI bot & multi-world auto-tour (psp_bot.cpp) */
+void psp_bot_init(const char *base_dir);
+int  psp_bot_active(void);
+int  psp_bot_blank_save(void);
+void psp_bot_stop(void);
+int  psp_bot_poll(uint16_t *ds_buttons);
+void psp_bot_osd_text(char *out, size_t sz);
+
 #ifdef __cplusplus
 }
 #endif

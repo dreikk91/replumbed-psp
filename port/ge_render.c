@@ -398,13 +398,25 @@ void psp_ge_render_frame(void)
         int sx = (SCR_W - sw) / 2;
         ge_2d_render_engine(bot_eng, sx, 0, sw, sh, 256.0f, 0.0f, 0, bot_eng == 0, 256.0f);
     } else if (st->bottom_focus) {
-        /* Menus on bottom screen (Title menu, File Select, Options, Save): fill 480x272 widescreen */
-        ge_2d_render_engine(bot_eng, 0, 0, SCR_W, SCR_H, st->top_width, st->top_shift,
-                            st->narrow_layers, bot_eng == 0, st->game_width);
+        if (psp_tas_force_43()) {
+            int sw = 362, sx = (SCR_W - sw) / 2;
+            ge_2d_render_engine(bot_eng, sx, 0, sw, SCR_H, 256.0f, 0.0f,
+                                st->narrow_layers, bot_eng == 0, 256.0f);
+        } else {
+            /* Menus on bottom screen (Title menu, File Select, Options, Save): fill 480x272 widescreen */
+            ge_2d_render_engine(bot_eng, 0, 0, SCR_W, SCR_H, st->top_width, st->top_shift,
+                                st->narrow_layers, bot_eng == 0, st->game_width);
+        }
     } else {
-        /* Primary widescreen gameplay / World Map / Intro: full 480x272 (16:9)! */
-        ge_2d_render_engine(top_eng, 0, 0, SCR_W, SCR_H, st->top_width, st->top_shift,
-                            st->narrow_layers, top_eng == 0, st->game_width);
+        if (psp_tas_force_43()) {
+            int sw = 362, sx = (SCR_W - sw) / 2;
+            ge_2d_render_engine(top_eng, sx, 0, sw, SCR_H, 256.0f, 0.0f,
+                                st->narrow_layers, top_eng == 0, 256.0f);
+        } else {
+            /* Primary widescreen gameplay / World Map / Intro: full 480x272 (16:9)! */
+            ge_2d_render_engine(top_eng, 0, 0, SCR_W, SCR_H, st->top_width, st->top_shift,
+                                st->narrow_layers, top_eng == 0, st->game_width);
+        }
     }
 
     /* Draw touch cursor if visible (minigames / sub-screen peek) */
@@ -432,15 +444,31 @@ void psp_ge_render_frame(void)
         sceGuDisable(GU_BLEND);
         sceGuDisable(GU_ALPHA_TEST);
         sceGuDisable(GU_DEPTH_TEST);
-        ge_draw_rect(2, SCR_H - 13, 276, SCR_H - 2, 0xA0000000u);
+        ge_draw_rect(2, SCR_H - 13, (psp_tas_active() || psp_bot_active()) ? 360 : 276, SCR_H - 2, 0xA0000000u);
         if (!g_osd_valid) {
             g_osd_valid = 1;
-            osd_build(5, SCR_H - 11, 0xFF00FF80u, "NSMB b%d %u.%ufps CPU:%u.%ums GE:%u.%ums %dMHz",
-                      NSMB_PSP_BUILD_NUM,
-                      (unsigned)(g_fps_tenths / 10u), (unsigned)(g_fps_tenths % 10u),
-                      (unsigned)(g_cpu_us_avg / 1000u), (unsigned)((g_cpu_us_avg / 100u) % 10u),
-                      (unsigned)(g_ge_us_avg / 1000u), (unsigned)((g_ge_us_avg / 100u) % 10u),
-                      psp_cpu_mhz());
+            if (psp_tas_active()) {
+                osd_build(5, SCR_H - 11, 0xFF00FFFFu, "NSMB b%d %u.%ufps CPU:%u.%ums TAS f=%u",
+                          NSMB_PSP_BUILD_NUM,
+                          (unsigned)(g_fps_tenths / 10u), (unsigned)(g_fps_tenths % 10u),
+                          (unsigned)(g_cpu_us_avg / 1000u), (unsigned)((g_cpu_us_avg / 100u) % 10u),
+                          (unsigned)psp_tas_frame());
+            } else if (psp_bot_active()) {
+                char btxt[48];
+                psp_bot_osd_text(btxt, sizeof(btxt));
+                osd_build(5, SCR_H - 11, 0xFF00FFFFu, "NSMB b%d %u.%ufps CPU:%u.%ums %s",
+                          NSMB_PSP_BUILD_NUM,
+                          (unsigned)(g_fps_tenths / 10u), (unsigned)(g_fps_tenths % 10u),
+                          (unsigned)(g_cpu_us_avg / 1000u), (unsigned)((g_cpu_us_avg / 100u) % 10u),
+                          btxt);
+            } else {
+                osd_build(5, SCR_H - 11, 0xFF00FF80u, "NSMB b%d %u.%ufps CPU:%u.%ums GE:%u.%ums %dMHz",
+                          NSMB_PSP_BUILD_NUM,
+                          (unsigned)(g_fps_tenths / 10u), (unsigned)(g_fps_tenths % 10u),
+                          (unsigned)(g_cpu_us_avg / 1000u), (unsigned)((g_cpu_us_avg / 100u) % 10u),
+                          (unsigned)(g_ge_us_avg / 1000u), (unsigned)((g_ge_us_avg / 100u) % 10u),
+                          psp_cpu_mhz());
+            }
         }
         osd_draw();
     }

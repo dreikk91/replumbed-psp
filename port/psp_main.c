@@ -240,6 +240,8 @@ int main(int argc, char **argv)
 
     /* Snapshot initial .data (including loaded PC_assets) for overlay reloads. */
     psp_sys_snapshot_initial_data();
+    psp_tas_init(g_base_dir);
+    psp_bot_init(g_base_dir);
     psp_save_init(g_base_dir);
     psp_gx3d_init();
 

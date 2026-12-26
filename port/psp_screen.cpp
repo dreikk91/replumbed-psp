@@ -62,18 +62,19 @@ static void set_title_values(float shift, float beyond, int lower_wide)
 void psp_screen_init(void)
 {
     memset(&g_state, 0, sizeof(g_state));
-    g_state.top_width = PSP_WIDE_PX;
+    float init_w = psp_tas_force_43() ? 256.0f : PSP_WIDE_PX;
+    g_state.top_width = init_w;
     g_state.game_width = 256.0f;
     g_prev_cam_frames = 0;
     g_cam_ran = 0;
     g_map_aspect = DS_ASPECT_43;
 
-    set_val(PC_VIEW_WIDTH, (uint32_t)(int32_t)(PSP_WIDE_PX * 4096.0f + 0.5f));
+    set_val(PC_VIEW_WIDTH, (uint32_t)(int32_t)(init_w * 4096.0f + 0.5f));
     set_val(PC_MAP_ASPECT, DS_ASPECT_43);
-    set_val(PC_SPRITE_RIGHT, (uint32_t)PSP_WIDE_PX);
+    set_val(PC_SPRITE_RIGHT, (uint32_t)init_w);
     set_val(PC_HUD_EXTRA, 0);
     set_val(PC_TEXT_SHIFT, 0);
-    set_val(PC_TILE_COLUMNS, 28);
+    set_val(PC_TILE_COLUMNS, psp_tas_force_43() ? 20u : 28u);
     set_val(PC_HUD_PIECES, 0);
     set_val(PC_AUTOSAVE, 1);
     set_val(PC_MODELS, 0);
@@ -115,21 +116,24 @@ void psp_screen_after_frame(void)
     g_prev_cam_frames = cam_frames;
     int drawn = in_level && g_cam_ran;
 
+    int force_43 = psp_tas_force_43();
     int on_map = (scene == SCENE_WORLD_MAP);
-    float map_width = (on_map && g_map_aspect != DS_ASPECT_43)
+    float map_width = (on_map && !force_43 && g_map_aspect != DS_ASPECT_43)
                       ? ((float)g_map_aspect * (192.0f / 4096.0f))
                       : 256.0f;
-    g_map_aspect = on_map ? PSP_ASPECT_FX : DS_ASPECT_43;
+    g_map_aspect = (on_map && !force_43) ? PSP_ASPECT_FX : DS_ASPECT_43;
     set_val(PC_MAP_ASPECT, (uint32_t)g_map_aspect);
 
     int on_title = (scene == SCENE_TITLE);
     int32_t title_seen = (int32_t)get_val(PC_OUT_TITLE_WIDTH);
-    float title_width = (on_title && title_seen > 0x100000) ? ((float)title_seen * (1.0f / 4096.0f)) : 256.0f;
+    float title_width = (on_title && !force_43 && title_seen > 0x100000) ? ((float)title_seen * (1.0f / 4096.0f)) : 256.0f;
     int options = (in_level || on_map) && bottom_menu;
     int versus = bottom_menu && (scene == SCENE_VS_CONNECT || scene == SCENE_VS_MENU);
     int results = (scene == SCENE_VS_RESULT);
 
-    float width = PSP_WIDE_PX;
+    float width = force_43 ? 256.0f : PSP_WIDE_PX;
+    set_val(PC_VIEW_WIDTH, (uint32_t)(int32_t)(width * 4096.0f + 0.5f));
+    set_val(PC_TILE_COLUMNS, force_43 ? 20u : 28u);
     float shift = (on_title || options || versus || results) ? ((width - 256.0f) * 0.5f) : 0.0f;
 
     g_state.scene = scene;
@@ -153,6 +157,7 @@ void psp_screen_after_frame(void)
 
     static uint16_t s_prev_scene = 0xFFFF;
     static int s_prev_bot = -1;
+    static int s_prev_drawn = 0;
     if (scene != s_prev_scene || bottom_menu != s_prev_bot) {
         const Ds3dScene *sc3d = psp_gx3d_get_scene();
         uint32_t dc0 = *(const volatile uint32_t *)(g_ds_io + 0x00);
@@ -162,9 +167,14 @@ void psp_screen_after_frame(void)
                 (unsigned)dc0, (unsigned)dc1,
                 sc3d ? (unsigned)sc3d->num_draws : 0u,
                 sc3d ? (unsigned)sc3d->num_verts : 0u);
+        if (scene != s_prev_scene)
+            psp_tas_on_scene(scene, 0);
         s_prev_scene = scene;
         s_prev_bot = bottom_menu;
     }
+    if (drawn && !s_prev_drawn)
+        psp_tas_on_scene(scene, 1);
+    s_prev_drawn = drawn;
 
     psp_input_set_touch_mode(bottom_menu, both_screens);
 }

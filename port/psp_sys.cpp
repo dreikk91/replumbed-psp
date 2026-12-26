@@ -719,6 +719,11 @@ void OS_InitTick()
 
 OSTick OS_GetTick()
 {
+    if (psp_tas_active()) {
+        /* Frame-clock locked DS ticks (523656 Hz / 59.8261 Hz = 8753 ticks per VBlank)
+         * so FPS drops on PSP never disturb game timers, alarms, or TAS sync. */
+        return (OSTick)g_vblank_count * 8753ULL;
+    }
     uint32_t dt_us = sceKernelGetSystemTimeLow() - g_boot_time_us;
     return ((OSTick)dt_us * 523656ULL) / 1000000ULL;
 }
@@ -1234,6 +1239,22 @@ void PM_DeletePostSleepCallback(PMSleepCallbackInfo*) {}
 void RTC_Init() {}
 RTCResult RTC_GetDateTime(RTCDate* date, RTCTime* time)
 {
+    if (psp_tas_active()) {
+        int yr = 2000, mo = 7, dy = 27, hr = 11, mn = 25, sc = 12;
+        psp_tas_get_rtc(&yr, &mo, &dy, &hr, &mn, &sc);
+        if (date) {
+            date->year  = (yr >= 2000) ? (u32)(yr - 2000) : 0u;
+            date->month = (u32)mo;
+            date->day   = (u32)dy;
+            date->week  = (u32)sceRtcGetDayOfWeek(yr, mo, dy);
+        }
+        if (time) {
+            time->hour   = (u32)hr;
+            time->minute = (u32)mn;
+            time->second = (u32)sc;
+        }
+        return RTC_RESULT_SUCCESS;
+    }
     ScePspDateTime t;
     memset(&t, 0, sizeof(t));
     sceRtcGetCurrentClockLocalTime(&t);

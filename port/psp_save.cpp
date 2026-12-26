@@ -34,7 +34,7 @@ static int load_file(const char *path)
 
 static void flush_save(void)
 {
-    if (!g_save_dirty)
+    if (!g_save_dirty || psp_tas_blank_save() || psp_bot_blank_save())
         return;
     sceIoMkdir(g_save_dir, 0777);
     SceUID fd = sceIoOpen(g_save_tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
@@ -70,7 +70,9 @@ void psp_save_init(const char *base_dir)
     snprintf(g_save_bak, sizeof(g_save_bak), "%sSAVES/nsmb.sav.bak", base_dir);
     g_save_dirty = 0;
 
-    if (load_file(g_save_path)) {
+    if (psp_tas_blank_save() || psp_bot_blank_save()) {
+        psp_log("SAVE: automated test blank in-memory save active (user nsmb.sav untouched)\n");
+    } else if (load_file(g_save_path)) {
         psp_log("SAVE: loaded %s (%u bytes)\n", g_save_path, (unsigned)g_save_size);
     } else if (load_file(g_save_bak)) {
         psp_log("SAVE: restored backup %s (%u bytes)\n", g_save_bak, (unsigned)g_save_size);
