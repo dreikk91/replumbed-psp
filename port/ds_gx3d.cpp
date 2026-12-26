@@ -16,6 +16,7 @@
 /* Double-buffered scenes: g_build_idx is written by game, 1 - g_build_idx is drawn by PSP GE. */
 static Ds3dScene g_scenes[2];
 static int g_build_idx = 0;
+static uint32_t g_scene_no = 0;
 
 /* Matrix stacks (4x4 column-major / DS row-major: DS transforms row-vector v * M) */
 struct alignas(16) Mat4 { float m[16]; }; /* 16-byte aligned for the VFPU (never on a Nitro stack) */
@@ -202,7 +203,10 @@ static void open_scene(void)
     Ds3dScene* sc = &g_scenes[g_build_idx];
     sc->num_verts = 0;
     sc->num_draws = 0;
+    sc->num_lists = 0;
+    sc->num_mtxs = 0;
     sc->valid = 0;
+    g_scene_no++;
     G.draw = NULL;
     G.next_vert = sc->verts;
     G.end_vert = sc->verts + DS3D_MAX_VERTS;
@@ -498,6 +502,7 @@ static void begin_vtxs(uint32_t prim)
     d->depth_equal = (uint8_t)((G.poly_attr_cur & GX_POLYGON_ATTR_MISC_DEPTHTEST_DECAL) != 0);
     d->xlu_depth_write = (uint8_t)((G.poly_attr_cur & GX_POLYGON_ATTR_MISC_XLU_DEPTH_UPDATE) != 0);
     d->invisible = 0;
+    d->list = -1;
     G.draw = d;
     G.out_and = ~0u;
 }
@@ -769,6 +774,173 @@ static void drain_zero_param_cmds(void)
     }
 }
 
+static inline uint32_t f3_to_bgr(const float c[3])
+{
+    uint32_t out = 0;
+    for (int i = 0; i < 3; i++) {
+        float v = c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i];
+        out |= (uint32_t)(v * 255.0f + 0.5f) << (i * 8);
+    }
+    return out;
+}
+
+/* Matrix of one key: GE units to view space, with the key's scale. Then the key's bounding box in clip space as
+ * center and extent. */
+static inline void key_matrix(float* out, const Mat4* pos, const GxKey* key, const Mat4* proj, float bounds[8])
+{
+    static const float unit __attribute__((aligned(16))) = 8.0f; /* 32768 / 4096 */
+    __asm__ volatile(
+        "lv.q C000,  0(%3)\n lv.q C010, 16(%3)\n lv.q C020, 32(%3)\n lv.q C030, 48(%3)\n"
+        "lv.s S200,  0(%2)\n lv.s S201,  4(%2)\n lv.s S202,  8(%2)\n lv.s S203, 0(%5)\n"
+        "lv.q C100,  0(%1)\n lv.q C110, 16(%1)\n lv.q C120, 32(%1)\n lv.q C130, 48(%1)\n"
+        "vscl.t C200, C200, S203\n"
+        "vscl.q C100, C100, S200\n vscl.q C110, C110, S201\n vscl.q C120, C120, S202\n"
+        "lv.q C230, 16(%2)\n"
+        "sv.q C100,  0(%0)\n sv.q C110, 16(%0)\n sv.q C120, 32(%0)\n sv.q C130, 48(%0)\n"
+        /* M300 = clip matrix of the key */
+        "vtfm4.q C300, E000, C100\n vtfm4.q C310, E000, C110\n"
+        "vtfm4.q C320, E000, C120\n vtfm4.q C330, E000, C130\n"
+        "vtfm4.q C210, E300, C230\n"
+        "lv.q C230, 32(%2)\n"
+        "vabs.q C300, C300\n vabs.q C310, C310\n vabs.q C320, C320\n"
+        "vscl.q C300, C300, S230\n vscl.q C310, C310, S231\n vscl.q C320, C320, S232\n"
+        "vadd.q C300, C300, C310\n vadd.q C300, C300, C320\n"
+        "sv.q C210, 0(%4)\n sv.q C300, 16(%4)\n"
+        : : "r"(out), "r"(pos->m), "r"(key), "r"(proj->m), "r"(bounds), "r"(&unit) : "memory");
+}
+
+/* Sends a whole display list as one draw that the GE transforms. Returns 0 if the decoder has to do it. */
+static int send_converted(const uint32_t* words, uint32_t count, uint32_t prefix)
+{
+    if (G.draw)
+        return 0;
+    const GxList* l = gxl_get(words, count, prefix, g_scene_no);
+    if (!l)
+        return 0;
+    Ds3dScene* sc = &g_scenes[g_build_idx];
+    if (sc->num_draws >= DS3D_MAX_DRAWS || sc->num_lists >= DS3D_MAX_LISTS ||
+        sc->num_mtxs + l->num_keys > DS3D_MAX_MTXS || (l->uses_matrices && (g_mtx_mode == 0 || g_mtx_mode == 3))) {
+        g_gxl_stats.back_scene++;
+        return 0;
+    }
+    uint32_t tex_param = G.tex_param;
+    uint32_t texgen = ((tex_param >> 26) & 7u) ? tex_param >> 30 : 0u;
+    const float* tm = g_tex_mtx.m;
+    if (texgen > 1 || (texgen == 1 && (tm[1] != 0.0f || tm[4] != 0.0f))) {
+        g_gxl_stats.back_texgen++;
+        return 0;
+    }
+
+    float (*mtx)[16] = &sc->mtxs[sc->num_mtxs];
+    uint32_t hidden = ~0u;
+    float lo_w = 1e30f, hi_w = 0.0f, lo_z = 1e30f, hi_z = -1e30f;
+    int near_hit = 0, guard_hit = 0;
+    for (int k = 0; k < l->num_keys; k++) {
+        static float b[8] __attribute__((aligned(16)));
+        const GxKey* key = &l->keys[k];
+        key_matrix(mtx[k], key->stack < 0 ? &g_pos_mtx : &g_pos_stack[key->stack], key, &g_proj_mtx, b);
+        float w0 = b[3] - b[7], w1 = b[3] + b[7];
+        uint32_t out = 0;
+        if (b[0] - b[4] > w1) out |= 1;
+        if (b[0] + b[4] < -w1) out |= 2;
+        if (b[1] - b[5] > w1) out |= 4;
+        if (b[1] + b[5] < -w1) out |= 8;
+        if (b[2] + b[6] < -w1) out |= 16;
+        hidden &= out;
+        /* The GE drops triangles that reach far outside the screen, and clips at another near plane than the DS */
+        if (w0 <= 1e-3f || b[2] - b[6] + w0 < 0.0f) near_hit = 1;
+        if (fabsf(b[0]) + b[4] > 6.5f * w0 || fabsf(b[1]) + b[5] > 6.5f * w0) guard_hit = 1;
+        if (w0 < lo_w) lo_w = w0;
+        if (w1 > hi_w) hi_w = w1;
+        if (b[2] - b[6] < lo_z) lo_z = b[2] - b[6];
+        if (b[2] + b[6] > hi_z) hi_z = b[2] + b[6];
+    }
+    if (!hidden && near_hit) { g_gxl_stats.back_near++; return 0; }
+    if (!hidden && guard_hit) { g_gxl_stats.back_guard++; return 0; }
+
+    begin_vtxs(l->end_prim);
+    Ds3dDraw* d = G.draw;
+    G.draw = NULL;
+    if (hidden || d->cull_mode == 0) {
+        sc->num_draws--;
+        g_gxl_stats.hidden++;
+    } else {
+        Ds3dList* g = &sc->lists[sc->num_lists];
+        d->list = (int32_t)sc->num_lists++;
+        memcpy(g->proj, g_proj_mtx.m, sizeof(g->proj));
+        g->batches = l->batches;
+        g->num_batches = l->num_batches;
+        g->first_mtx = sc->num_mtxs;
+        sc->num_mtxs += l->num_keys;
+        g->color_mode = l->color_mode;
+        g->num_lights = 0;
+        g->color = G.color;
+
+        float s0 = l->has_uv ? (float)l->uv_min[0] * (1.0f / 16.0f) : G.raw_s;
+        float t0 = l->has_uv ? (float)l->uv_min[1] * (1.0f / 16.0f) : G.raw_t;
+        float su = 1.0f, sv = 1.0f, ou = 0.0f, ov = 0.0f;
+        if (texgen == 1) { /* as in texgen_vertex */
+            su = tm[0]; ou = (tm[8] + tm[12]) * (1.0f / 16.0f);
+            sv = tm[5]; ov = (tm[9] + tm[13]) * (1.0f / 16.0f);
+        }
+        g->uv_scale[0] = su * (1.0f / 16.0f); g->uv_offset[0] = s0 * su + ou;
+        g->uv_scale[1] = sv * (1.0f / 16.0f); g->uv_offset[1] = t0 * sv + ov;
+
+        if (l->color_mode == GXL_LIT) {
+            /* The GE makes normals and lights unit length; the DS does not, so their length goes into the colour. */
+            const Mat4* vec = l->keys[0].stack < 0 ? &g_vec_mtx : &g_vec_stack[l->keys[0].stack];
+            const float* vm = vec->m;
+            float vec_len = sqrtf(vm[0] * vm[0] + vm[1] * vm[1] + vm[2] * vm[2]);
+            float base[3] = { g_mat_emi[0], g_mat_emi[1], g_mat_emi[2] };
+            uint32_t mask = G.poly_attr_cur & 0xFu;
+            for (int i = 0; i < 4; i++) {
+                if (!(mask & (1u << i))) continue;
+                const float* dir = g_light_dir[i];
+                float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+                float inv = len > 1e-6f ? -1.0f / len : 0.0f;
+                float strength = len * vec_len;
+                float col[3];
+                for (int c = 0; c < 3; c++) {
+                    base[c] += g_mat_amb[c] * g_light_col[i][c];
+                    col[c] = g_light_col[i][c] * strength;
+                    g->light_dir[g->num_lights][c] = dir[c] * inv;
+                }
+                g->light_color[g->num_lights++] = f3_to_bgr(col);
+            }
+            g->emissive = f3_to_bgr(base);
+            g->diffuse = f3_to_bgr(g_mat_diff);
+        }
+
+        union { float f; int32_t i; } a = { lo_w }, b = { hi_w };
+        if (a.i < G.min_w) G.min_w = a.i;
+        if (b.i > G.max_w) G.max_w = b.i;
+        if (lo_z < G.min_z) G.min_z = lo_z;
+        if (hi_z > G.max_z) G.max_z = hi_z;
+        g_gxl_stats.drawn++;
+        g_gxl_stats.drawn_verts += l->num_verts;
+    }
+
+    /* Leave everything as the list's own commands would have */
+    if (l->end_stack >= 0) {
+        g_pos_mtx = g_pos_stack[l->end_stack];
+        g_vec_mtx = g_vec_stack[l->end_stack];
+        G.clip_dirty = 1;
+        G.light_dirty = 1;
+    }
+    if (l->uses_matrices) {
+        mat_scale_left(&g_pos_mtx, l->end_scale[0], l->end_scale[1], l->end_scale[2]);
+        G.clip_dirty = 1;
+    }
+    for (int i = 0; i < 3; i++) G.vtx[i] = (float)l->end_pos[i] * FX_TO_F;
+    if (l->has_uv) {
+        G.s = G.raw_s = (float)l->end_uv[0] * (1.0f / 16.0f);
+        G.t = G.raw_t = (float)l->end_uv[1] * (1.0f / 16.0f);
+    }
+    if (l->color_mode == GXL_COLOR) exec_cmd(0x20, &l->end_color);
+    else if (l->color_mode == GXL_LIT) exec_cmd(0x21, &l->end_color);
+    return 1;
+}
+
 extern "C" {
 
 void psp_gx3d_init(void)
@@ -797,6 +969,18 @@ void psp_gx3d_init(void)
 void psp_gx_fifo_send(const uint32_t* words, uint32_t count)
 {
     const uint32_t* end = words + count;
+    if (count >= 24) {
+        /* NNS_G3dGeSendDL sends the first command word of a short list on its own */
+        int split = g_param_need > 0 && g_param_got == 0;
+        if (split || g_param_need == 0) {
+            uint32_t prefix = split ? (g_fifo_cmds << 8) | g_cur_cmd : 0u;
+            if (send_converted(words, count, prefix)) {
+                g_fifo_cmds = 0;
+                g_param_need = 0;
+                return;
+            }
+        }
+    }
     while (g_param_need > 0 && words < end) /* finish a command that the last call left incomplete */
         psp_gx_fifo_write(*words++);
     if (words < end)

@@ -2,6 +2,7 @@
 /* Captured Nintendo DS 3D frame geometry (produced by ds_gx3d.cpp, rendered by ge_3d.c).
  * Uses PSP-friendly float32 clip/NDC coordinates and 0xAABBGGRR vertex colors (zero doubles!). */
 #include <stdint.h>
+#include "ds_gxlist.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -9,6 +10,8 @@ extern "C" {
 
 #define DS3D_MAX_VERTS  16384
 #define DS3D_MAX_DRAWS  2048
+#define DS3D_MAX_LISTS  256
+#define DS3D_MAX_MTXS   1024
 
 /* Single pre-transformed vertex ready for PSP GE 3D submission.
  * Note: x,y,z are in DS clip-space (-w..+w) with w kept so ge_3d.c can clip against near plane
@@ -35,11 +38,28 @@ typedef struct {
     uint8_t  depth_equal;
     uint8_t  xlu_depth_write;
     uint8_t  invisible;    /* every vertex is outside the same plane */
+    int32_t  list;         /* index into the scene's lists, or -1: num_verts vertices from first_vert */
 } Ds3dDraw;
+
+/* A converted display list with everything the GE needs to transform and light it. */
+typedef struct {
+    float    proj[16];            /* DS projection matrix, row vectors */
+    const GxBatch *batches;       /* they and their vertices outlive the scene, the GxList itself may not */
+    uint32_t num_batches;
+    uint32_t first_mtx;           /* scene's mtxs: one per key of the list */
+    uint8_t  color_mode;          /* GXL_* */
+    uint8_t  num_lights;
+    float    uv_scale[2], uv_offset[2]; /* stored u16 to texels: texel = value * scale + offset */
+    uint32_t color;               /* GXL_UNIFORM */
+    uint32_t emissive, diffuse;   /* GXL_LIT, 0x00BBGGRR */
+    float    light_dir[4][3];     /* towards the light */
+    uint32_t light_color[4];
+} __attribute__((aligned(16))) Ds3dList;
 
 typedef struct {
     uint32_t num_verts;
     uint32_t num_draws;
+    uint32_t num_lists, num_mtxs;
     int32_t  min_w, max_w; /* range over the vertices in front of the near plane, as float bits; min > max if none */
     float    min_z, max_z;
     uint32_t clear_color;  /* raw DS REG_CLEAR_COLOR */
@@ -51,6 +71,8 @@ typedef struct {
     uint8_t  w_buffer;
     Ds3dVert verts[DS3D_MAX_VERTS] __attribute__((aligned(64))); /* whole cache lines, see ds_new_cache_line */
     Ds3dDraw draws[DS3D_MAX_DRAWS];
+    Ds3dList lists[DS3D_MAX_LISTS];
+    float    mtxs[DS3D_MAX_MTXS][16] __attribute__((aligned(64))); /* GE units to DS view space, row vectors */
 } Ds3dScene;
 
 /* Gives the 64-byte cache line at p to the CPU without reading it from memory first: only for a line that is about

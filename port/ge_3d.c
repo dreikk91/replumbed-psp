@@ -3,7 +3,8 @@
  *  - Only COMP4x4 / DIRECT use 16-bit swizzled GU_PSM_5551 (zero 32-bit textures!)
  *  - Dirty-tracked against g_ds_tex_gen / g_ds_texpltt_gen with explicit dcache writeback
  *  - Near-plane clip-space clipping + screen-space backface culling (avoids GE 4096px drop)
- *  - Non-indexed batched GU_TRIANGLES, opaque pass then translucent pass
+ *  - Converted display lists (ds_gxlist.cpp) are transformed, lit and culled by the GE itself
+ *  - Other draws: indexed GU_TRIANGLES projected here; opaque pass then translucent pass
  */
 #include <pspkernel.h>
 #include <pspgu.h>
@@ -521,15 +522,16 @@ static int clip_tri_near(const Ds3dVert in[3], Ds3dVert out[4])
 }
 
 /* Per-frame depth mapping state (auto-normalized to fill PSP's 16-bit Z buffer [16..65500]!).
- * Supports DS linear W-buffering (GX_BUFFERMODE_W) and normalized Z-buffering (GX_BUFFERMODE_Z),
- * preventing 16-bit Z-fighting on far perspective models like Peach's dress & World Map! */
+ * Where w varies the depth is made from -1/w over the range that the scene really uses. Unlike w itself the GE can
+ * compute that for the lists it transforms, and like the DS's own depth it is linear on the screen. */
 static int   g_use_w_depth = 0;
 static float g_depth_min = -1.0f;
 static float g_depth_scale = 32742.0f;
 
 static inline float map_depth_16(float z_clip, float w_clip, float inv_w)
 {
-    float d = g_use_w_depth ? w_clip : (z_clip * inv_w);
+    float d = g_use_w_depth ? -inv_w : (z_clip * inv_w);
+    (void)w_clip;
     float sz = 16.0f + (d - g_depth_min) * g_depth_scale;
     if (sz < 0.0f) sz = 0.0f;
     else if (sz > 65534.0f) sz = 65534.0f;
@@ -651,7 +653,7 @@ static char *project_draw(const Ds3dVert *v, int n, uint32_t alpha, GeVtx3DScree
                          : "=&r"(a), "=&r"(b), "=&r"(c) : "r"(v), "r"(o), "r"(alpha8) : "memory");          \
     }
     if (g_use_w_depth) {
-        PROJECT("vmov.s S002, S003\n vmov.s S102, S103\n")
+        PROJECT("vneg.s S002, S010\n vneg.s S102, S110\n")
     } else {
         PROJECT("")
     }
@@ -677,6 +679,158 @@ static inline __attribute__((always_inline)) void emit_tri(TriSink *k, int a, in
     uint16_t *o = &k->idx[k->ni];
     o[0] = (uint16_t)a; o[1] = (uint16_t)b; o[2] = (uint16_t)c;
     k->ni += 3;
+}
+
+/* ---- Converted display lists: the GE transforms them ---- */
+
+/* The list that libpspgu is writing (its own global); commands are added to it directly. */
+extern struct { uint32_t *start, *current; } *gu_list;
+
+static inline uint32_t ge_float(uint32_t cmd, float f)
+{
+    union { float f; uint32_t u; } v = { f };
+    return (cmd << 24) | (v.u >> 8);
+}
+
+/* Matrix commands take the rows of a DS matrix as they are. */
+static inline uint32_t *ge_mtx_4x3(uint32_t *o, uint32_t num_cmd, uint32_t first, const float *m)
+{
+    uint32_t data = num_cmd + 1u;
+    *o++ = (num_cmd << 24) | first;
+    for (int r = 0; r < 4; r++, m += 4) {
+        *o++ = ge_float(data, m[0]);
+        *o++ = ge_float(data, m[1]);
+        *o++ = ge_float(data, m[2]);
+    }
+    return o;
+}
+
+enum {
+    GE_VADDR = 0x01, GE_PRIM = 0x04, GE_BASE = 0x10, GE_VTYPE = 0x12, GE_LIGHTING = 0x17, GE_LIGHT0 = 0x18,
+    GE_CULL_ON = 0x1D, GE_BONE = 0x2A, GE_WORLD = 0x3A, GE_VIEW = 0x3C, GE_PROJ = 0x3E,
+    GE_TEX_SU = 0x48, GE_TEX_SV = 0x49, GE_TEX_OU = 0x4A, GE_TEX_OV = 0x4B,
+    GE_MAT_UPDATE = 0x53, GE_MAT_EMISSIVE = 0x54, GE_MAT_AMBIENT = 0x55, GE_MAT_DIFFUSE = 0x56, GE_MAT_ALPHA = 0x58,
+    GE_AMBIENT = 0x5C, GE_AMBIENT_ALPHA = 0x5D, GE_LIGHT_MODE = 0x5E, GE_LIGHT_TYPE = 0x5F, GE_LIGHT_POS = 0x63,
+    GE_LIGHT_COL = 0x8F, GE_CULL_FACE = 0x9B
+};
+
+static const float k_identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+typedef struct {
+    float proj[16];
+    uint8_t vp[4];
+    int valid;          /* the matrices above are loaded */
+    int world_identity;
+    int cull;           /* what the GE has: -1 off, else a cull mode */
+} ListState;
+
+static void draw_list(const Ds3dScene *sc, const Ds3dDraw *d, ListState *st,
+                      float vp_x0, float vp_y0, float vp_w, float vp_h)
+{
+    const Ds3dList *g = &sc->lists[d->list];
+    uint32_t *o = gu_list->current;
+
+    if (!st->valid || memcmp(st->vp, &d->vp_x0, 4) != 0 || memcmp(st->proj, g->proj, sizeof(st->proj)) != 0) {
+        /* DS clip space -> the GE's, with the viewport and the depth mapping folded in. The GE viewport is the whole
+         * screen, 65535 depths high. */
+        float ax = vp_w * (1.0f / SCR_W), bx = (vp_x0 + vp_w * 0.5f) * (2.0f / SCR_W) - 1.0f;
+        float ay = vp_h * (1.0f / SCR_H), by = 1.0f - (vp_y0 + vp_h * 0.5f) * (2.0f / SCR_H);
+        /* depth = 16 + (d - min) * scale, and the GE computes 32767 + 32767 * z / w */
+        float zs = g_depth_scale * (1.0f / 32767.0f);
+        float zc = (16.0f - g_depth_min * g_depth_scale) * (1.0f / 32767.0f) - 1.0f;
+        *o++ = GE_PROJ << 24;
+        for (int r = 0; r < 4; r++) {
+            const float *m = &g->proj[r * 4];
+            float z = g_use_w_depth ? (r == 3 ? -zs : 0.0f) : m[2] * zs;
+            *o++ = ge_float(GE_PROJ + 1, m[0] * ax + m[3] * bx);
+            *o++ = ge_float(GE_PROJ + 1, m[1] * ay + m[3] * by);
+            *o++ = ge_float(GE_PROJ + 1, z + m[3] * zc);
+            *o++ = ge_float(GE_PROJ + 1, m[3]);
+        }
+        if (!st->valid)
+            o = ge_mtx_4x3(o, GE_VIEW, 0, k_identity);
+        memcpy(st->proj, g->proj, sizeof(st->proj));
+        memcpy(st->vp, &d->vp_x0, 4);
+        st->valid = 1;
+    }
+
+    int cull = d->cull_mode == 3 ? -1 : d->cull_mode;
+    if (cull != st->cull) {
+        *o++ = (GE_CULL_ON << 24) | (cull >= 0);
+        if (cull >= 0) *o++ = (GE_CULL_FACE << 24) | (cull == 2 ? 0u : 1u); /* 0: clockwise ones on the screen are hidden */
+        st->cull = cull;
+    }
+
+    uint32_t tfmt = (d->tex_param >> 26) & 7u;
+    if (tfmt != 0) {
+        float iu = 1.0f / (float)(8 << ((d->tex_param >> 20) & 7u));
+        float iv = 1.0f / (float)(8 << ((d->tex_param >> 23) & 7u));
+        /* mirrored textures are stored twice as large */
+        if ((d->tex_param & 0x50000u) == 0x50000u) iu *= 0.5f;
+        if ((d->tex_param & 0xA0000u) == 0xA0000u) iv *= 0.5f;
+        *o++ = ge_float(GE_TEX_SU, g->uv_scale[0] * iu * 32768.0f);
+        *o++ = ge_float(GE_TEX_SV, g->uv_scale[1] * iv * 32768.0f);
+        *o++ = ge_float(GE_TEX_OU, g->uv_offset[0] * iu);
+        *o++ = ge_float(GE_TEX_OV, g->uv_offset[1] * iv);
+    }
+
+    uint32_t alpha5 = (d->poly_attr >> 16) & 0x1Fu;
+    uint32_t alpha = alpha5 == 0 ? 255u : (alpha5 << 3) | (alpha5 >> 2);
+    if (g->color_mode == GXL_LIT) {
+        *o++ = (GE_LIGHTING << 24) | 1u;
+        *o++ = GE_MAT_UPDATE << 24;
+        *o++ = GE_LIGHT_MODE << 24;
+        *o++ = (GE_MAT_EMISSIVE << 24) | g->emissive;
+        *o++ = GE_MAT_AMBIENT << 24;
+        *o++ = (GE_MAT_DIFFUSE << 24) | g->diffuse;
+        *o++ = (GE_MAT_ALPHA << 24) | alpha;
+        *o++ = GE_AMBIENT << 24;
+        *o++ = (GE_AMBIENT_ALPHA << 24) | 0xFFu;
+        for (uint32_t i = 0; i < 4; i++) {
+            *o++ = ((GE_LIGHT0 + i) << 24) | (i < g->num_lights);
+            if (i >= g->num_lights) continue;
+            *o++ = (GE_LIGHT_TYPE + i) << 24; /* directional, diffuse only */
+            for (uint32_t c = 0; c < 3; c++)
+                *o++ = ge_float(GE_LIGHT_POS + i * 3 + c, g->light_dir[i][c]);
+            *o++ = (GE_LIGHT_COL + i * 3) << 24;
+            *o++ = ((GE_LIGHT_COL + i * 3 + 1) << 24) | g->light_color[i];
+        }
+    } else if (g->color_mode == GXL_COLOR && alpha != 255u) {
+        /* Vertex colours have one bit of alpha: let them be the ambient material under white light, whose alpha is ours */
+        *o++ = (GE_LIGHTING << 24) | 1u;
+        *o++ = (GE_MAT_UPDATE << 24) | 1u;
+        *o++ = GE_LIGHT_MODE << 24;
+        *o++ = GE_MAT_EMISSIVE << 24;
+        *o++ = (GE_AMBIENT << 24) | 0xFFFFFFu;
+        *o++ = (GE_AMBIENT_ALPHA << 24) | alpha;
+        for (uint32_t i = 0; i < 4; i++) *o++ = (GE_LIGHT0 + i) << 24;
+    } else {
+        *o++ = GE_LIGHTING << 24;
+        if (g->color_mode == GXL_UNIFORM) {
+            *o++ = (GE_MAT_AMBIENT << 24) | (g->color & 0xFFFFFFu);
+            *o++ = (GE_MAT_ALPHA << 24) | alpha;
+        }
+    }
+
+    const float (*mtx)[16] = &sc->mtxs[g->first_mtx];
+    for (uint32_t i = 0; i < g->num_batches; i++) {
+        const GxBatch *b = &g->batches[i];
+        if (b->num_keys == 1) {
+            o = ge_mtx_4x3(o, GE_WORLD, 0, mtx[b->keys[0]]);
+            st->world_identity = 0;
+        } else {
+            if (!st->world_identity) o = ge_mtx_4x3(o, GE_WORLD, 0, k_identity);
+            st->world_identity = 1;
+            for (uint32_t k = 0; k < b->num_keys; k++)
+                o = ge_mtx_4x3(o, GE_BONE, k * 12u, mtx[b->keys[k]]);
+        }
+        uint32_t addr = (uint32_t)(uintptr_t)b->verts;
+        *o++ = (GE_VTYPE << 24) | b->vtype;
+        *o++ = (GE_BASE << 24) | ((addr >> 8) & 0xF0000u);
+        *o++ = (GE_VADDR << 24) | (addr & 0xFFFFFFu);
+        *o++ = (GE_PRIM << 24) | (GU_TRIANGLE_STRIP << 16) | b->count;
+    }
+    gu_list->current = o;
 }
 
 uint32_t g_prof_3d_us = 0;
@@ -707,8 +861,8 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
     /* If perspective (w varies significantly), linear W still beats 16-bit 1/z by 100x! */
     if (has_w && (perspective || (sc->w_buffer && max_w > min_w + 1e-3f))) {
         g_use_w_depth = 1;
-        g_depth_min = min_w;
-        g_depth_scale = 65480.0f / (max_w - min_w);
+        g_depth_min = -1.0f / min_w;
+        g_depth_scale = 65480.0f / (1.0f / min_w - 1.0f / max_w);
     } else if (max_nz > min_nz + 1e-5f) {
         g_use_w_depth = 0;
         g_depth_min = min_nz;
@@ -778,6 +932,10 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
 
     static uint16_t xlu_list[DS3D_MAX_DRAWS]; /* found in the first pass, so the second need not read every draw */
     uint32_t num_xlu = 0;
+    ListState ls;
+    ls.valid = 0;
+    ls.world_identity = 0;
+    ls.cull = -1;
 
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 0) {
@@ -798,7 +956,7 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
         for (uint32_t di = 0; di < num; di++) {
             const Ds3dDraw *d = &sc->draws[pass ? xlu_list[di] : di];
             if (pass == 0) {
-                if (d->num_verts < 3 || d->invisible || d->cull_mode == 0) continue;
+                if (d->list < 0 && (d->num_verts < 3 || d->invisible || d->cull_mode == 0)) continue;
                 if (d->is_translucent) {
                     xlu_list[num_xlu++] = (uint16_t)di;
                     continue;
@@ -809,11 +967,15 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
             uint32_t pmode = (d->poly_attr >> 4) & 3u;
             uint32_t state_key = ((uint32_t)d->depth_equal) | ((uint32_t)d->xlu_depth_write << 1) |
                                  (pmode << 2) | ((tfmt != 0) ? 16u : 0u);
-            int need_flush = (state_key != cur_state_key) ||
+            int need_flush = d->list >= 0 || (state_key != cur_state_key) ||
                              (tfmt != 0 && (d->tex_param != cur_tex_param || d->pltt_base != cur_pltt_base)) ||
                              (k.ni - batch_start + DRAW_MAX_V * 6 > BATCH_MAX_I);
 
             if (need_flush && k.ni > batch_start) {
+                if (ls.cull >= 0) {
+                    sceGuDisable(GU_CULL_FACE); /* done here already */
+                    ls.cull = -1;
+                }
                 sceGuDrawArray(GU_TRIANGLES,
                                GU_INDEX_16BIT | GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
                                k.ni - batch_start, &k.idx[batch_start], k.out);
@@ -859,6 +1021,11 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
             float vp_w  = ((float)(d->vp_x1 - d->vp_x0 + 1) * (1.0f / 256.0f)) * base_3d_w;
             float vp_y0 = (float)dst_y + ((float)(191 - d->vp_y1) * scale_y);
             float vp_h  = (float)(d->vp_y1 - d->vp_y0 + 1) * scale_y;
+
+            if (d->list >= 0) {
+                draw_list(sc, d, &ls, vp_x0, vp_y0, vp_w, vp_h);
+                continue;
+            }
 
             int n = (int)d->num_verts;
             if (n > DRAW_MAX_V) n = DRAW_MAX_V;
@@ -928,12 +1095,18 @@ void ge_3d_render(int dst_x, int dst_y, int dst_w, int dst_h,
         }
 
         if (k.ni > batch_start) {
+            if (ls.cull >= 0) {
+                sceGuDisable(GU_CULL_FACE);
+                ls.cull = -1;
+            }
             sceGuDrawArray(GU_TRIANGLES,
                            GU_INDEX_16BIT | GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
                            k.ni - batch_start, &k.idx[batch_start], k.out);
         }
     }
 
+    sceGuDisable(GU_LIGHTING);
+    sceGuDisable(GU_CULL_FACE);
     sceGuDisable(GU_BLEND);
     sceGuDisable(GU_DEPTH_TEST);
     sceGuDepthMask(GU_FALSE);
