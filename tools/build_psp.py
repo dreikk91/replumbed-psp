@@ -3,7 +3,7 @@
 Usage:
   python tools/build_psp.py --compile-only   # compile census of all decomp C++ units
   python tools/build_psp.py                  # full build -> build/psp_dist/PSP/GAME/NSMB/EBOOT.PBP
-  python tools/build_psp.py --release        # without the bot -> build/release/PSP/GAME/NSMB/EBOOT.PBP
+  python tools/build_psp.py --release        # the bot only starts with L+R held -> build/release/PSP/GAME/NSMB/EBOOT.PBP
 """
 import concurrent.futures
 import hashlib
@@ -380,8 +380,7 @@ def main():
             run_cmd([BIN / "psp-gcc.exe", "-G0", f"-I{SDK / 'include'}", "-c", src, "-o", o])
         return o
 
-    port_srcs = [p for p in sorted(PORT.glob("*")) if p.suffix in (".c", ".cpp", ".S")
-                 and not (RELEASE and p.name == "psp_bot.cpp")]
+    port_srcs = [p for p in sorted(PORT.glob("*")) if p.suffix in (".c", ".cpp", ".S")]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         port_objs = list(pool.map(compile_port, port_srcs))
     print(f"Compiled {len(port_objs)} port objects")
@@ -486,6 +485,7 @@ def main():
     ])
     DIST.mkdir(parents=True, exist_ok=True)
     shutil.copy2(OUT / "EBOOT.PBP", DIST / "EBOOT.PBP")
+    shutil.copy2(ROOT / "tools" / "bot_levels.txt", DIST / "bot_levels.txt")
     if not RELEASE:
         shutil.copy2(elf, DIST / "replumbed.elf")
     print(f"SUCCESS: {DIST / 'EBOOT.PBP'} ({(DIST / 'EBOOT.PBP').stat().st_size // 1024} KB)")

@@ -1,10 +1,12 @@
 /* Plays the levels one after another with inputs that were found by searching in the game itself (tools/solver).
- * Active when bot.txt lies next to EBOOT.PBP; the inputs are in bot_levels.txt (format: tools/solver/solver.cpp, write_level).
+ * Active when L and R are held while the game starts, in development builds also when bot.txt (its settings) lies next to
+ * EBOOT.PBP; the inputs are in bot_levels.txt (format: tools/solver/solver.cpp, write_level).
  * The game is the same from run to run once clocks, noise and the music's beat are out of it (psp_bot_active() in psp_sys.cpp
  * and ds_sound.cpp), so the inputs of each frame are enough. SELECT + START stops the bot.
  * The solver's build has this file too: there the level and the keys come from the search (tools/solver/sim.cpp).
  */
 #include <pspkernel.h>
+#include <pspctrl.h>
 #include <pspiofilemgr.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -141,13 +143,20 @@ static void check_position(void)
 
 void psp_bot_init(const char *base_dir)
 {
+    SceCtrlData pad = {};
+    sceCtrlPeekBufferPositive(&pad, 1);
+    const uint32_t both = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER;
+    int held = (pad.Buttons & both) == both;
     g_active = 0;
-    char *text = read_file(base_dir, "bot.txt");
-    if (!text)
+#ifdef NSMB_RELEASE
+    if (!held)
         return;
-    g_loaded = 1;
-    g_fast = strstr(text, "fast") != NULL;
-    const char *list = strstr(text, "stages ");
+#endif
+    char *text = read_file(base_dir, "bot.txt");
+    if (!text && !held)
+        return;
+    g_fast = text && strstr(text, "fast") != NULL;
+    const char *list = text ? strstr(text, "stages ") : NULL;
     if (list && strncmp(list + 7, "all", 3) != 0) {
         size_t n = 0;
         g_stages[n++] = ' ';
@@ -162,6 +171,7 @@ void psp_bot_init(const char *base_dir)
         psp_log("BOT: bot_levels.txt is missing\n");
         return;
     }
+    g_loaded = 1;
     for (g_next = g_levels; next_level();)
         g_total++;
     g_next = g_levels;

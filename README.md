@@ -32,7 +32,7 @@ PPSSPP_DIR=C:/path/to/ppsspp
 ```
 python tools/build_psp.py              # build/psp_dist/PSP/GAME/NSMB/EBOOT.PBP
 python tools/build_psp.py --prx-only   # build/psp/replumbed.prx, for PSPLink
-python tools/build_psp.py --release    # build/release/PSP/GAME/NSMB/EBOOT.PBP, without the bot
+python tools/build_psp.py --release    # build/release/PSP/GAME/NSMB/EBOOT.PBP, where only L+R starts the bot
 ```
 
 ## Install
@@ -42,7 +42,7 @@ The save is written to `SAVES/nsmb.sav` in the same folder, the log to `nsmb_psp
 
 ## Automated runs
 
-- `tools/bot_tour.txt`: copy it as `bot.txt` next to `EBOOT.PBP`, together with `tools/bot_levels.txt`, and a bot beats the levels one after another without being hit (80 of 86; not yet 7-8, 7-9, 8-2, 8-9, 8-10, 8-12). Instead of `all` it takes a list (`stages 1-1 8-11`); a line `fast` runs the game as fast as it can.
+- Hold L+R while the game starts and a bot beats the levels one after another without being hit (80 of 86; not yet 7-8, 7-9, 8-2, 8-9, 8-10, 8-12). It needs `bot_levels.txt` (the build puts it there) next to `EBOOT.PBP`. `tools/bot_tour.txt`, copied there as `bot.txt`, has its settings and in development builds starts it without the buttons: instead of `all` it takes a list (`stages 1-1 8-11`); a line `fast` runs the game as fast as it can and shows only one frame in 32.
 - `tools/solver/` finds these inputs: it builds the same game logic for the computer and searches in it. Whatever changes that logic can make them wrong: `python tools/solver/build.py`, then `python tools/solver/solve.py --check`.
 - `tools/convert_tas.py` converts a TAS movie (`.bk2`, `.dsm`) to `tas.bin`, played back if it is next to `EBOOT.PBP`.
 
