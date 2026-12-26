@@ -1,0 +1,23 @@
+# The game and everything made from it: players bring their own copy
+*.nds
+*.sav
+*.sav.bak
+*.bin
+/orig/
+/saves*/
+SAVES/
+# TAS movies belong to their authors
+*.bk2
+*.dsm
+*.zip
+# Build output, logs, screenshots
+/build/
+*.log
+*.PBP
+*.elf
+*.prx
+# This machine only
+/local.env
+/.claude/
+__pycache__/
+*.pyc
