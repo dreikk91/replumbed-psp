@@ -131,7 +131,16 @@ void psp_tas_pre_poll(void);
 int  psp_tas_poll(uint16_t *ds_buttons, int *tx, int *ty, int *touch_down);
 void psp_tas_get_rtc(int *year, int *month, int *day, int *hour, int *min, int *sec);
 
-/* Plays the levels with the inputs that tools/solver found (psp_bot.cpp) */
+/* Plays the levels with the inputs that tools/solver found (psp_bot.cpp). Release builds have no bot. */
+#ifdef NSMB_RELEASE
+#define psp_bot_init(base_dir)      ((void)(base_dir))
+#define psp_bot_active()            0
+#define psp_bot_blank_save()        0
+#define psp_bot_stop()              ((void)0)
+#define psp_bot_poll(ds_buttons)    ((void)(ds_buttons), 0)
+#define psp_bot_skips_picture()     0
+#define psp_bot_osd_text(out, sz)   ((void)(sz), (void)((out)[0] = 0))
+#else
 void psp_bot_init(const char *base_dir);
 int  psp_bot_active(void);
 int  psp_bot_blank_save(void);
@@ -140,6 +149,7 @@ int  psp_bot_poll(uint16_t *ds_buttons);
 int  psp_bot_frame(void);
 int  psp_bot_skips_picture(void);
 void psp_bot_osd_text(char *out, size_t sz);
+#endif
 
 #ifdef __cplusplus
 }

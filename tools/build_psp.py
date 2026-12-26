@@ -3,6 +3,7 @@
 Usage:
   python tools/build_psp.py --compile-only   # compile census of all decomp C++ units
   python tools/build_psp.py                  # full build -> build/psp_dist/PSP/GAME/NSMB/EBOOT.PBP
+  python tools/build_psp.py --release        # without the bot -> build/release/PSP/GAME/NSMB/EBOOT.PBP
 """
 import concurrent.futures
 import hashlib
@@ -30,8 +31,9 @@ BUILD = ROOT / "build"
 OVR_INC = BUILD / "override"
 OVR_SRC = BUILD / "patched_src"
 OBJ = BUILD / "obj"
-OUT = BUILD / "psp"
-DIST = BUILD / "psp_dist" / "PSP" / "GAME" / "NSMB"
+RELEASE = "--release" in sys.argv
+OUT = BUILD / ("psp_release" if RELEASE else "psp")
+DIST = BUILD / ("release" if RELEASE else "psp_dist") / "PSP" / "GAME" / "NSMB"
 PORT = ROOT / "port"
 
 # Low-level DS hardware / runtime units natively replaced in port/
@@ -160,6 +162,10 @@ PORT_CXXFLAGS = [
     f"-I{DECOMP_INC}",
     f"-I{PC_GAME}",
 ]
+
+if RELEASE:
+    PORT_CFLAGS.append("-DNSMB_RELEASE")
+    PORT_CXXFLAGS.append("-DNSMB_RELEASE")
 
 LIB_FLAGS = [
     "-lpspaudio", "-lpspgu", "-lpsprtc", "-lpsppower",
@@ -374,7 +380,8 @@ def main():
             run_cmd([BIN / "psp-gcc.exe", "-G0", f"-I{SDK / 'include'}", "-c", src, "-o", o])
         return o
 
-    port_srcs = [p for p in sorted(PORT.glob("*")) if p.suffix in (".c", ".cpp", ".S")]
+    port_srcs = [p for p in sorted(PORT.glob("*")) if p.suffix in (".c", ".cpp", ".S")
+                 and not (RELEASE and p.name == "psp_bot.cpp")]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         port_objs = list(pool.map(compile_port, port_srcs))
     print(f"Compiled {len(port_objs)} port objects")
@@ -479,7 +486,8 @@ def main():
     ])
     DIST.mkdir(parents=True, exist_ok=True)
     shutil.copy2(OUT / "EBOOT.PBP", DIST / "EBOOT.PBP")
-    shutil.copy2(elf, DIST / "replumbed.elf")
+    if not RELEASE:
+        shutil.copy2(elf, DIST / "replumbed.elf")
     print(f"SUCCESS: {DIST / 'EBOOT.PBP'} ({(DIST / 'EBOOT.PBP').stat().st_size // 1024} KB)")
     if "--prx" in sys.argv:
         link_prx(port_objs, rsp, ld, modules, count)

@@ -32,6 +32,7 @@ PPSSPP_DIR=C:/path/to/ppsspp
 ```
 python tools/build_psp.py              # build/psp_dist/PSP/GAME/NSMB/EBOOT.PBP
 python tools/build_psp.py --prx-only   # build/psp/replumbed.prx, for PSPLink
+python tools/build_psp.py --release    # build/release/PSP/GAME/NSMB/EBOOT.PBP, without the bot
 ```
 
 ## Install
