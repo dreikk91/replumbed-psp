@@ -27,6 +27,7 @@ struct PCAssetEntry {
 extern "C" const PCAssetEntry PC_assets[];
 
 static SceUID g_rom_fd = -1;
+static char g_rom_path[320];
 static uint32_t g_rom_size = 0;
 static uint8_t g_rom_hdr[0x200] __attribute__((aligned(64)));
 static PspOverlay *g_overlays = NULL;
@@ -87,15 +88,8 @@ static uint8_t *blz_unpack(const uint8_t *data, size_t size, size_t *out_size)
     return out;
 }
 
-int psp_rom_read(uint32_t offset, void *dst, uint32_t size)
+static int read_rom_file(uint32_t offset, void *dst, uint32_t size)
 {
-    if (g_rom_fd < 0 || !dst || size == 0)
-        return 0;
-    if (offset >= g_rom_size)
-        return 0;
-    if (offset + size > g_rom_size)
-        size = g_rom_size - offset;
-
     if (sceIoLseek(g_rom_fd, (SceOff)offset, PSP_SEEK_SET) < 0)
         return 0;
 
@@ -126,6 +120,33 @@ int psp_rom_read(uint32_t offset, void *dst, uint32_t size)
     return 1;
 }
 
+int psp_rom_read(uint32_t offset, void *dst, uint32_t size)
+{
+    if (g_rom_fd < 0 || !dst || size == 0)
+        return 0;
+    if (offset >= g_rom_size)
+        return 0;
+    if (offset + size > g_rom_size)
+        size = g_rom_size - offset;
+    if (read_rom_file(offset, dst, size))
+        return 1;
+
+    /* Sleep mode closes the file, and the Memory Stick needs a moment after waking up. The game cannot go on without
+     * its data (it doesn't look at errors), so wait until the file is back. */
+    psp_log("ROM: read at 0x%x failed, opening the file again\n", (unsigned)offset);
+    while (psp_is_running()) {
+        if (g_rom_fd >= 0)
+            sceIoClose(g_rom_fd);
+        g_rom_fd = sceIoOpen(g_rom_path, PSP_O_RDONLY, 0);
+        if (g_rom_fd >= 0 && read_rom_file(offset, dst, size)) {
+            psp_log("ROM: reading again\n");
+            return 1;
+        }
+        sceKernelDelayThread(100000);
+    }
+    return 0;
+}
+
 int psp_rom_init(const char *base_dir)
 {
     static const char *const kNames[] = {
@@ -134,12 +155,11 @@ int psp_rom_init(const char *base_dir)
         "rom.nds",
         "NSMB.NDS",
     };
-    char path[320];
     for (unsigned i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
-        snprintf(path, sizeof(path), "%s%s", base_dir, kNames[i]);
-        g_rom_fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+        snprintf(g_rom_path, sizeof(g_rom_path), "%s%s", base_dir, kNames[i]);
+        g_rom_fd = sceIoOpen(g_rom_path, PSP_O_RDONLY, 0);
         if (g_rom_fd >= 0) {
-            psp_log("ROM: opened %s\n", path);
+            psp_log("ROM: opened %s\n", g_rom_path);
             break;
         }
     }
