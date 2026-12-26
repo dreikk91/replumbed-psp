@@ -131,12 +131,14 @@ void psp_tas_pre_poll(void);
 int  psp_tas_poll(uint16_t *ds_buttons, int *tx, int *ty, int *touch_down);
 void psp_tas_get_rtc(int *year, int *month, int *day, int *hour, int *min, int *sec);
 
-/* Live reactive Mario AI bot & multi-world auto-tour (psp_bot.cpp) */
+/* Plays the levels with the inputs that tools/solver found (psp_bot.cpp) */
 void psp_bot_init(const char *base_dir);
 int  psp_bot_active(void);
 int  psp_bot_blank_save(void);
 void psp_bot_stop(void);
 int  psp_bot_poll(uint16_t *ds_buttons);
+int  psp_bot_frame(void);
+int  psp_bot_skips_picture(void);
 void psp_bot_osd_text(char *out, size_t sz);
 
 #ifdef __cplusplus

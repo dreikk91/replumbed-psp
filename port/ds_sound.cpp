@@ -582,9 +582,14 @@ static inline int16_t snd_rand_range(int16_t lo, int16_t hi)
     return (int16_t)((int32_t)lo + (int32_t)((g_snd_rng >> 16) % span));
 }
 
+/* Enemies hop to the music: they look at variables that the sequences set. The mixer's thread is not tied to the game's
+ * frames, so while the bot plays the sequences have variables of their own and the game sees the ones from their start. */
+static s16 g_bot_vars[16][16];
+
 static inline s16* get_seq_var(int pl_idx, uint8_t var)
 {
     if (!g_shared || var >= 32) return NULL;
+    if (var < 16 && psp_bot_active()) return &g_bot_vars[pl_idx][var];
     return (var < 16) ? &g_shared->players[pl_idx].variables[var]
                       : &g_shared->globalVariables[var - 16];
 }
@@ -1237,7 +1242,7 @@ static void exec_snd_cmd(const SNDCommand* c)
             if (g_ch[i].owner_player == pi) g_ch[i].active = 0;
         if (g_shared) {
             for (int v = 0; v < 16; v++)
-                g_shared->players[pi].variables[v] = -1;
+                g_shared->players[pi].variables[v] = g_bot_vars[pi][v] = -1;
         }
         DsPlayer* pl = &g_pl[pi];
         memset(pl, 0, sizeof(*pl));

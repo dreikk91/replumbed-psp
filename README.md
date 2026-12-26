@@ -41,7 +41,8 @@ The save is written to `SAVES/nsmb.sav` in the same folder, the log to `nsmb_psp
 
 ## Automated runs
 
-- `tools/bot_tour.txt`: copy it as `bot.txt` next to `EBOOT.PBP`, and a bot plays through levels of all worlds.
+- `tools/bot_tour.txt`: copy it as `bot.txt` next to `EBOOT.PBP`, together with `tools/bot_levels.txt`, and a bot beats the levels one after another without being hit (80 of 86; not yet 7-8, 7-9, 8-2, 8-9, 8-10, 8-12). Instead of `all` it takes a list (`stages 1-1 8-11`); a line `fast` runs the game as fast as it can.
+- `tools/solver/` finds these inputs: it builds the same game logic for the computer and searches in it. Whatever changes that logic can make them wrong: `python tools/solver/build.py`, then `python tools/solver/solve.py --check`.
 - `tools/convert_tas.py` converts a TAS movie (`.bk2`, `.dsm`) to `tas.bin`, played back if it is next to `EBOOT.PBP`.
 
 Both start from a blank save in memory and leave yours alone (except a movie converted with `--keep-save`). SELECT+START stops them.
@@ -51,7 +52,7 @@ Both start from a blank save in memory and leave yours alone (except a movie con
 | Path | Contents |
 |---|---|
 | `port/` | The PSP side: 3D (`ds_gx3d`, `ds_gxlist`, `ge_3d`), 2D (`ge_2d`), sound, input, files, saves |
-| `tools/` | Build, override generator, PPSSPP runner, TAS converter |
+| `tools/` | Build, override generator, PPSSPP runner, TAS converter, level solver |
 | `replumbed/` | Upstream, as a git submodule at a fixed commit. It is never modified: `tools/gen_overrides.py` writes patched copies of a few files to `build/` |
 
 To move to a newer upstream: `git -C replumbed checkout <tag>`, rebuild, test, then commit the `replumbed` entry.

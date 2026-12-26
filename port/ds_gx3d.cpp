@@ -81,9 +81,29 @@ static void mat_ident(Mat4* m)
     m->m[0] = m->m[5] = m->m[10] = m->m[15] = 1.0f;
 }
 
+/* The game reads matrices back to place what it throws and carries. The VFPU's last bit is not that of the PC, where the
+ * bot's inputs were found, but the FPU's is: tools/solver/sim.cpp multiplies in the same order. */
+static __attribute__((noinline)) void mat_mul_exact(Mat4* out, const Mat4* a, const Mat4* b)
+{
+    Mat4 r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            r.m[i * 4 + j] = a->m[i * 4] * b->m[j] + a->m[i * 4 + 1] * b->m[4 + j] + a->m[i * 4 + 2] * b->m[8 + j] + a->m[i * 4 + 3] * b->m[12 + j];
+    *out = r;
+}
+
+static __attribute__((noinline)) void mat_mul_exact(Mat4* out, const uint32_t* p, int rows)
+{
+    Mat4 m;
+    mat_ident(&m);
+    for (int i = 0; i < rows * 3; i++) m.m[i / 3 * 4 + i % 3] = (float)(int32_t)p[i] * FX_TO_F;
+    mat_mul_exact(out, &m, out);
+}
+
 /* out = a * b. VFPU registers: M000-M200 belong to these helpers, M500-M700 to gx_run. */
 static void mat_mul(Mat4* out, const Mat4* a, const Mat4* b)
 {
+    if (psp_bot_active()) { mat_mul_exact(out, a, b); return; }
     __asm__ volatile(
         "lv.q C000,  0(%2)\n lv.q C010, 16(%2)\n lv.q C020, 32(%2)\n lv.q C030, 48(%2)\n"
         "lv.q C100,  0(%1)\n lv.q C110, 16(%1)\n lv.q C120, 32(%1)\n lv.q C130, 48(%1)\n"
@@ -114,6 +134,7 @@ static inline void mat_trans_left(Mat4* out, float tx, float ty, float tz)
 /* out = (4x3 fixed-point matrix p) * out */
 static void mat_mul_4x3_left(Mat4* out, const uint32_t* p)
 {
+    if (psp_bot_active()) { mat_mul_exact(out, p, 4); return; }
     __asm__ volatile(
         "lv.q C000,  0(%0)\n lv.q C010, 16(%0)\n lv.q C020, 32(%0)\n lv.q C030, 48(%0)\n"
         "lv.s S100,  0(%1)\n lv.s S101,  4(%1)\n lv.s S102,  8(%1)\n"
@@ -131,6 +152,7 @@ static void mat_mul_4x3_left(Mat4* out, const uint32_t* p)
 /* out = (3x3 fixed-point matrix p) * out; the translation row stays */
 static void mat_mul_3x3_left(Mat4* out, const uint32_t* p)
 {
+    if (psp_bot_active()) { mat_mul_exact(out, p, 3); return; }
     __asm__ volatile(
         "lv.q C000,  0(%0)\n lv.q C010, 16(%0)\n lv.q C020, 32(%0)\n"
         "vzero.q C030\n"

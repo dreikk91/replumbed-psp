@@ -388,7 +388,8 @@ void psp_sys_vblank_step(void)
     run_reset_test();
     psp_screen_after_frame();
     psp_save_tick();
-    psp_ge_render_frame();
+    if (!psp_bot_skips_picture())
+        psp_ge_render_frame();
     psp_note_frame();
 
     g_vblank_count++;
@@ -719,9 +720,9 @@ void OS_InitTick()
 
 OSTick OS_GetTick()
 {
-    if (psp_tas_active()) {
+    if (psp_tas_active() || psp_bot_active()) {
         /* Frame-clock locked DS ticks (523656 Hz / 59.8261 Hz = 8753 ticks per VBlank)
-         * so FPS drops on PSP never disturb game timers, alarms, or TAS sync. */
+         * so FPS drops on PSP never disturb game timers, alarms, or TAS and bot sync. */
         return (OSTick)g_vblank_count * 8753ULL;
     }
     uint32_t dt_us = sceKernelGetSystemTimeLow() - g_boot_time_us;
@@ -857,7 +858,7 @@ void OS_GetMacAddress(u8* addr)
 
 void OS_GetLowEntropyData(u32 buffer[8])
 {
-    uint32_t t = sceKernelGetSystemTimeLow();
+    uint32_t t = psp_bot_active() ? 0 : sceKernelGetSystemTimeLow(); /* the bot needs the same game each time */
     for (int i = 0; i < 8; i++)
         buffer[i] = t ^ (0x9E3779B9u * (uint32_t)(i + 1));
 }
