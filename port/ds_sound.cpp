@@ -512,7 +512,7 @@ static int start_note(int pl_idx, int tr_idx, int key, int vel, int len)
     if (want_psg) {
         ch->type = 3;
         ch->duty = inst.param.wave & 7;
-        ch->note_len = tr->tie ? -1 : (len > 0 ? len : 1);
+        ch->note_len = tr->tie ? -1 : (len > 0 ? len : -2);
         update_ch_pitch(ch, tr);
         ch->active = 1;
         return ci;
@@ -520,7 +520,7 @@ static int start_note(int pl_idx, int tr_idx, int key, int vel, int len)
     if (want_noise) {
         ch->type = 4;
         ch->lfsr = 0x7FFFu;
-        ch->note_len = tr->tie ? -1 : (len > 0 ? len : 1);
+        ch->note_len = tr->tie ? -1 : (len > 0 ? len : -2);
         update_ch_pitch(ch, tr);
         ch->active = 1;
         return ci;
@@ -562,10 +562,11 @@ static int start_note(int pl_idx, int tr_idx, int key, int vel, int len)
     }
     if (ch->length == 0) return -1;
 
-    /* len == 0 on a one-shot sample plays the entire sample naturally (-2)! */
+    /* Nitro ARM7: len == 0 has no countdown release (-2); note_wait parks on wait_ch until
+     * one-shot sample ends, decay reaches silence, channel is stolen, or STOP_SEQ stops the player. */
     if (tr->tie) ch->note_len = -1;
     else if (len > 0) ch->note_len = len;
-    else ch->note_len = (ch->repeat_mode == 1) ? 1 : -2;
+    else ch->note_len = -2;
 
     update_ch_pitch(ch, tr);
     ch->pos_fp = 0;
@@ -972,12 +973,13 @@ static void tick_sequencers(void)
                 }
             }
             if (!any) {
-                /* Release any stray tied notes and keep ticking until finite note_len notes finish */
+                /* Release any stray tied or unbounded looping/PSG notes, and keep ticking finite note_len notes */
                 int any_pending = 0;
                 for (int c = 0; c < 16; c++) {
                     DsChannel* ch = &g_ch[c];
                     if (ch->active && ch->owner_player == i) {
-                        if (ch->note_len == -1) {
+                        if (ch->note_len == -1 ||
+                            (ch->note_len == -2 && (ch->repeat_mode == 1 || ch->type >= 3))) {
                             ch->note_len = 0;
                             ch->env_stage = 3;
                         } else if (ch->note_len > 0) {
@@ -1028,7 +1030,14 @@ static void tick_sequencers(void)
             } else if (ch->env_stage == 1) {
                 int32_t target = g_sustain_db[ch->env_sustain & 127];
                 ch->env_db -= nitro_calc_decay(ch->env_decay);
-                if (ch->env_db <= target) { ch->env_db = target; ch->env_stage = 2; }
+                if (ch->env_db <= target) {
+                    ch->env_db = target;
+                    if (ch->note_len == -2 && target <= ENV_DB_MIN) {
+                        ch->active = 0;
+                        continue;
+                    }
+                    ch->env_stage = 2;
+                }
             } else if (ch->env_stage == 3) {
                 ch->env_db -= nitro_calc_decay(ch->env_release);
                 if (ch->env_db <= ENV_DB_MIN) { ch->env_db = ENV_DB_MIN; ch->active = 0; continue; }
