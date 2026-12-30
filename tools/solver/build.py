@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_psp as psp
 import gen_overrides
 
-TOOLS = Path(os.environ.get("NSMB_CLANG_BIN", "D:/msys64/clang64/bin"))
+TOOLS = Path(os.environ.get("NSMB_CLANG_BIN", "C:/msys64/clang64/bin"))
 OUT = ROOT / "build" / "solver"
 OBJ = OUT / "obj"
 TARGET = "--target=x86_64-unknown-linux-gnux32"

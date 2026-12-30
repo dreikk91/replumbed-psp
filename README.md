@@ -12,12 +12,19 @@ Runs on real hardware through PSPLink. Development build: only part of the game 
 
 A PSP with 64 MB of memory (PSP-2000 or later) and custom firmware are required.
 
-## Build
+## Builder (Windows x64)
+
+Download `nsmb-psp-builder-windows-x64.zip` from the releases, extract it and run `nsmb-psp-builder.exe`. It asks for an output folder and, optionally, your `.nds` file. On the first run it downloads the PSP compiler (about 100 MB) and the upstream sources, then writes the `NSMB` folder. No Python or PSPDEV installation is needed.
+
+From the command line: `nsmb-psp-builder.exe OUTPUT_FOLDER --rom GAME.nds`.
+
+## Build from source
 
 On Windows, with [pspdev](https://github.com/pspdev/pspdev) and Python 3:
 
 ```
-git clone --recurse-submodules <this repository>
+git clone --recurse-submodules https://github.com/dreikk91/replumbed-psp
+cd replumbed-psp
 ```
 
 Create `local.env` in the repository's folder, or set the same environment variables:
@@ -33,6 +40,7 @@ PPSSPP_DIR=C:/path/to/ppsspp
 python tools/build_psp.py              # build/psp_dist/PSP/GAME/NSMB/EBOOT.PBP
 python tools/build_psp.py --prx-only   # build/psp/replumbed.prx, for PSPLink
 python tools/build_psp.py --release    # build/release/PSP/GAME/NSMB/EBOOT.PBP, where only L+R starts the bot
+python tools/builder.py --package      # the builder above (needs PyInstaller)
 ```
 
 ## Install
@@ -58,6 +66,12 @@ Both start from a blank save in memory and leave yours alone (except a movie con
 
 To move to a newer upstream: `git -C replumbed checkout <tag>`, rebuild, test, then commit the `replumbed` entry.
 
-## Licence
+## Credits
 
-GPL-3.0, like Replumbed: see [LICENSE](LICENSE).
+- [Replumbed](https://github.com/gminustwo/replumbed) by [gminustwo](https://github.com/gminustwo): the decompilation and PC port this project is based on.
+- [NSMB-Code-Reference](https://github.com/MammaMiaTeam/NSMB-Code-Reference): names and addresses used by Replumbed.
+- [PSPDEV and PSPSDK](https://github.com/pspdev): the toolchain and libraries.
+
+## License
+
+MIT for this project's own code: see [LICENSE](LICENSE). Files derived from Replumbed, and any built program, are GPL-3.0: see [THIRD_PARTY.md](THIRD_PARTY.md).
