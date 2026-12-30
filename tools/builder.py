@@ -36,7 +36,7 @@ CXX_SHA256 = "4f63e5ad08105cbf98eaa0fa7ecf34d4d714256f364a6234cf42dc9cfba5a03c"
 FROZEN = getattr(sys, "frozen", False)
 SOURCE = Path(sys._MEIPASS) / "source" if FROZEN else Path(__file__).resolve().parents[1]
 CACHE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "nsmb-psp-builder"
-LICENSES = ("LICENSE", "COPYING", "THIRD_PARTY.md", "README.md")
+LICENSES = ("LICENSE", "THIRD_PARTY.md", "README.md")
 
 
 def download(url, path, sha256=None):

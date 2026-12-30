@@ -1,20 +1,6 @@
-# License scope and third-party notices
+# Third-party notices
 
-## MIT
-
-[LICENSE](LICENSE) covers the original contributions of this project's authors, except the files listed below.
-
-## GPL-3.0-or-later
-
-These files reproduce or adapt code of [Replumbed](https://github.com/gminustwo/replumbed) and are under the GNU General Public License, version 3 or later ([COPYING](COPYING)):
-
-- `port/psp_rom.cpp`
-- `port/psp_screen.cpp`
-- `port/psp_sys.cpp`
-- `tools/gen_overrides.py`
-- `tools/solver/sim_context.S`
-
-A program built from this repository combines these files and Replumbed's code with the rest: it is covered by the GPL-3.0 as a whole.
+This project is under the GNU General Public License, version 3 or later ([LICENSE](LICENSE)). It is derived from [Replumbed](https://github.com/gminustwo/replumbed) by [gminustwo](https://github.com/gminustwo), which has the same license.
 
 ## Upstream
 

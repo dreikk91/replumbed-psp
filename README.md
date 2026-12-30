@@ -74,4 +74,4 @@ To move to a newer upstream: `git -C replumbed checkout <tag>`, rebuild, test, t
 
 ## License
 
-MIT for this project's own code: see [LICENSE](LICENSE). Files derived from Replumbed, and any built program, are GPL-3.0: see [THIRD_PARTY.md](THIRD_PARTY.md).
+GPL-3.0-or-later, like Replumbed: see [LICENSE](LICENSE). It does not cover the game's code or data: see [THIRD_PARTY.md](THIRD_PARTY.md).
