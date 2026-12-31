@@ -14,6 +14,7 @@
 #include "Math/Math.hpp"
 #include "Nitro/Os.hpp"
 #include "System/App.hpp"
+#include "PC/Link.hpp"
 #include "PC/Port.hpp"
 #include "PC/Values.hpp"
 #include "PC/View.hpp"
@@ -33,6 +34,9 @@ extern fx32 PC_playerViewWidths[];
 /* External game symbols (exact mangled names from decomp) */
 namespace Minigame { struct Scene { static Scene* currentScene; u8 pad[12]; u16 id; }; }
 struct OptionsMenu { static u8 step; };
+/* Minigame/Scene.hpp's SCENE_FIRST and SCENE_MEMORY_MATCH: the menus between them are left only by touching their arrow. */
+#define MINIGAME_FIRST_MENU 0x148
+#define MINIGAME_FIRST_GAME 0x154
 
 static PspScreenState g_state;
 static uint32_t g_prev_cam_frames = 0;
@@ -86,9 +90,12 @@ void psp_screen_after_frame(void)
     uint16_t scene = Scene::currentSceneID;
     int both_screens = 0;
     int bottom_menu = 0;
+    int back_arrow = 0;
 
     if (App::bootTarget == App::BOOT_MINIGAMES) {
         both_screens = 1;
+        const Minigame::Scene *menu = Minigame::Scene::currentScene;
+        back_arrow = menu && menu->id > MINIGAME_FIRST_MENU && menu->id < MINIGAME_FIRST_GAME;
     } else {
         uint16_t left = OAM::objSlotsLeftSub;
         int sub_sprites = (left <= 128) ? (128 - (int)left) : 0;
@@ -96,6 +103,9 @@ void psp_screen_after_frame(void)
                           scene == SCENE_VS_CONNECT || scene == 7 ||
                           scene == SCENE_FILE_CORRUPTED || scene == SCENE_SOUND_TEST);
         bottom_menu = menu_scene && (sub_sprites > 0 || scene == SCENE_VS_CONNECT || scene == SCENE_VS_MENU);
+        /* Its error text is on the upper screen, the lower one is empty then. */
+        if (scene == SCENE_VS_CONNECT && PC_message == PC_MESSAGE_INTERRUPTED)
+            bottom_menu = 0;
         if (scene == SCENE_TITLE) {
             uint32_t v = get_val(PC_OUT_TITLE_MENU);
             if (v && (int8_t)(v & 0xFF) > 0)
@@ -128,7 +138,7 @@ void psp_screen_after_frame(void)
     int32_t title_seen = (int32_t)get_val(PC_OUT_TITLE_WIDTH);
     float title_width = (on_title && !force_43 && title_seen > 0x100000) ? ((float)title_seen * (1.0f / 4096.0f)) : 256.0f;
     int options = (in_level || on_map) && bottom_menu;
-    int versus = bottom_menu && (scene == SCENE_VS_CONNECT || scene == SCENE_VS_MENU);
+    int versus = scene == SCENE_VS_CONNECT || (bottom_menu && scene == SCENE_VS_MENU);
     int results = (scene == SCENE_VS_RESULT);
 
     float width = force_43 ? 256.0f : PSP_WIDE_PX;
@@ -176,7 +186,7 @@ void psp_screen_after_frame(void)
         psp_tas_on_scene(scene, 1);
     s_prev_drawn = drawn;
 
-    psp_input_set_touch_mode(bottom_menu, both_screens);
+    psp_input_set_touch_mode(bottom_menu, both_screens, back_arrow);
 }
 
 const PspScreenState *psp_screen_state(void)

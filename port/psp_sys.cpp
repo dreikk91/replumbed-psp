@@ -18,6 +18,7 @@
 #include "Nitro/CardInternal.hpp"
 #include "Nitro/FsInternal.hpp"
 #include "Nitro/Pxi.hpp"
+#include "Nitro/Mic.hpp"
 #include "Nitro/Pad.hpp"
 #include "Nitro/Pm.hpp"
 #include "Nitro/Rtc.hpp"
@@ -26,6 +27,8 @@
 #include "Nitro/SndDriver.hpp"
 #include "Runtime/Exception.hpp"
 #include "System/App.hpp"
+#include "PC/Achievements.hpp"
+#include "PC/Link.hpp"
 #include "PC/Port.hpp"
 #include "PC/View.hpp"
 #include "PC/Values.hpp"
@@ -41,7 +44,7 @@ u8 g_ds_shared[0x10000]    __attribute__((aligned(64)));
 u8 g_ds_pltt[0x800]        __attribute__((aligned(64)));
 u8 g_ds_oam[0x800]         __attribute__((aligned(64)));
 u8 g_ds_vram_bg[0x80000]   __attribute__((aligned(64)));
-u8 g_ds_vram_sbg[0x20000]  __attribute__((aligned(64)));
+u8 g_ds_vram_sbg[0x24000]  __attribute__((aligned(64)));
 u8 g_ds_vram_obj[0x40000]  __attribute__((aligned(64)));
 u8 g_ds_vram_sobj[0x20000] __attribute__((aligned(64)));
 u8 g_ds_vram_lcdc[0xA4000] __attribute__((aligned(64)));
@@ -1287,10 +1290,6 @@ u32 RTC_GetDayOfWeek(const RTCDate* date)
     return (u32)sceRtcGetDayOfWeek((int)(2000 + date->year), (int)date->month, (int)date->day);
 }
 
-void MIC_Init() {}
-s32  MIC_StartAutoSampling(const void*) { return 0; }
-s32  MIC_StopAutoSampling() { return 0; }
-void* MIC_GetLastSamplingAddress() { return NULL; }
 s32  MIC_DoSampling(u32, void* buf) { if (buf) *(u16*)buf = 0; return 0; }
 
 void CTRDG_Init() {}
@@ -1385,7 +1384,12 @@ void __register_global_object(void*, DestructorFunc, DestructorChain*) {}
 
 u32 PCH_event(u32 what, u32 a, u32 b, u32 c)
 {
-    (void)what; (void)a; (void)b; (void)c;
+    (void)b; (void)c;
+    /* There is no link to other consoles. 0 would mean "not yet" here, and the menus would wait for ever. */
+    if (what == PC_EVENT_LINK && a == PC_LINK_ASK)
+        return PC_LINK_BACK;
+    if (what == PC_EVENT_LINK && a == PC_LINK_CONNECT)
+        return 2;
     return 0;
 }
 
@@ -1470,6 +1474,7 @@ static __attribute__((noinline)) void restore_boot_state(void)
 
     psp_vram_reset();
     TP_Init();
+    MIC_Init();
     psp_gx3d_init();
     memset(&PC_shared, 0, sizeof(PC_shared));
     psp_screen_init();

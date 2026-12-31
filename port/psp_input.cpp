@@ -4,7 +4,9 @@
  *   Cross    -> DS B (Cancel / Jump / Run)
  *   Triangle -> DS X (Run / Fire)
  *   Square   -> DS Y (Run / Fire)
- *   D-Pad / Analog Stick -> DS D-Pad (or virtual touch cursor in touch/minigame mode)
+ *   D-Pad / Analog Stick -> DS D-Pad
+ * Minigames: D-Pad / Analog Stick move the pointer, Circle or R touches, Cross goes back (in a game: pause),
+ *   L, Triangle or Square blow into the microphone.
  *   L / R    -> DS L / R (In-level: Select drops stored item; L+Select toggles Sub-screen peek; R+Select toggles OSD)
  */
 #include <pspctrl.h>
@@ -13,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "Nitro/Mic.hpp"
 #include "Nitro/Pad.hpp"
 #include "psp_ds_hw.hpp"
 #include "psp_port.h"
@@ -26,6 +29,8 @@ static void input_self_test(void);
 /* Touch state for TP_* */
 static int g_touch_mode_bottom = 0;
 static int g_touch_mode_both   = 0;
+static int g_back_arrow = 0;     /* a minigame menu with an arrow to touch for going back */
+static int g_blowing = 0;
 static float g_cursor_x = 128.0f;
 static float g_cursor_y = 96.0f;
 static int g_cursor_visible = 0;
@@ -51,8 +56,9 @@ void psp_input_init(void)
     input_self_test();
 }
 
-void psp_input_set_touch_mode(int bottom_menu, int both_screens)
+void psp_input_set_touch_mode(int bottom_menu, int both_screens, int back_arrow)
 {
+    g_back_arrow = back_arrow;
     g_touch_mode_bottom = bottom_menu;
     g_touch_mode_both = both_screens;
     g_cursor_visible = both_screens;
@@ -68,6 +74,28 @@ void psp_input_get_cursor(int *x, int *y, int *visible, int *pressed)
 
 int psp_input_sub_peek(void) { return g_sub_peek; }
 int psp_input_osd_enabled(void) { return g_osd_enabled; }
+
+static float clamp(float v, float most)
+{
+    return v < 0.0f ? 0.0f : v > most ? most : v;
+}
+
+/* The DS samples the touch screen four times a frame, and the game wants three of these to agree. */
+#define TOUCH_SAMPLES_PER_FRAME 4
+
+static void sample_touch(float x, float y)
+{
+    if (!g_tp_ring || g_tp_count == 0)
+        return;
+    for (int i = 0; i < TOUCH_SAMPLES_PER_FRAME; i++) {
+        g_tp_latest = (g_tp_latest + 1) % (int32_t)g_tp_count;
+        TPData *d = &g_tp_ring[g_tp_latest];
+        d->x = g_touch_down ? (uint16_t)((int)x << 4) : 0;
+        d->y = g_touch_down ? (uint16_t)((int)y << 4) : 0;
+        d->touch = (uint16_t)(g_touch_down ? 1 : 0);
+        d->validity = 0;
+    }
+}
 
 static void apply_pad(const SceCtrlData &pad)
 {
@@ -100,15 +128,27 @@ static void apply_pad(const SceCtrlData &pad)
     if (b & PSP_CTRL_LEFT)  ds |= PAD_KEY_LEFT;
     if (b & PSP_CTRL_RIGHT) ds |= PAD_KEY_RIGHT;
 
+    float touch_x = g_cursor_x, touch_y = g_cursor_y;
     if (g_touch_mode_both) {
-        /* Analog stick drives touch cursor in minigames; Cross/R taps touch screen. */
         if (ax < -24 || ax > 24) g_cursor_x += (float)ax * 0.032f;
         if (ay < -24 || ay > 24) g_cursor_y += (float)ay * 0.032f;
-        if (g_cursor_x < 0.0f) g_cursor_x = 0.0f;
-        if (g_cursor_x > 255.0f) g_cursor_x = 255.0f;
-        if (g_cursor_y < 0.0f) g_cursor_y = 0.0f;
-        if (g_cursor_y > 191.0f) g_cursor_y = 191.0f;
-        g_touch_down = (b & (PSP_CTRL_CROSS | PSP_CTRL_RTRIGGER)) ? 1 : 0;
+        g_cursor_x += (float)(((ds & PAD_KEY_RIGHT) != 0) - ((ds & PAD_KEY_LEFT) != 0)) * 2.8f;
+        g_cursor_y += (float)(((ds & PAD_KEY_DOWN) != 0) - ((ds & PAD_KEY_UP) != 0)) * 2.8f;
+        g_cursor_x = clamp(g_cursor_x, 255.0f);
+        g_cursor_y = clamp(g_cursor_y, 191.0f);
+        g_touch_down = (b & (PSP_CTRL_CIRCLE | PSP_CTRL_RTRIGGER)) != 0;
+        g_blowing = (b & (PSP_CTRL_LTRIGGER | PSP_CTRL_TRIANGLE | PSP_CTRL_SQUARE)) != 0;
+        if (g_back_arrow && !g_touch_down && (b & PSP_CTRL_CROSS)) {
+            g_touch_down = 1;
+            touch_x = 236.0f;
+            touch_y = 171.0f;
+            ds &= ~PAD_BUTTON_B;
+        } else {
+            touch_x = g_cursor_x;
+            touch_y = g_cursor_y;
+        }
+        /* What the pointer takes is not for the game: A would pause it. */
+        ds &= PAD_BUTTON_B | PAD_BUTTON_START | PAD_BUTTON_SELECT;
     } else {
         /* Analog stick mirrors D-pad during platforming and menus. */
         if (ax < -42) ds |= PAD_KEY_LEFT;
@@ -116,15 +156,14 @@ static void apply_pad(const SceCtrlData &pad)
         if (ay < -42) ds |= PAD_KEY_UP;
         if (ay >  42) ds |= PAD_KEY_DOWN;
         g_touch_down = 0;
+        g_blowing = 0;
         /* In sub-screen peek mode, analog + R can touch bottom screen (e.g. stored item). */
         if (g_sub_peek) {
             g_cursor_visible = 1;
             if (ax < -24 || ax > 24) g_cursor_x += (float)ax * 0.032f;
             if (ay < -24 || ay > 24) g_cursor_y += (float)ay * 0.032f;
-            if (g_cursor_x < 0.0f) g_cursor_x = 0.0f;
-            if (g_cursor_x > 255.0f) g_cursor_x = 255.0f;
-            if (g_cursor_y < 0.0f) g_cursor_y = 0.0f;
-            if (g_cursor_y > 191.0f) g_cursor_y = 191.0f;
+            touch_x = g_cursor_x = clamp(g_cursor_x, 255.0f);
+            touch_y = g_cursor_y = clamp(g_cursor_y, 191.0f);
             if (b & PSP_CTRL_RTRIGGER) g_touch_down = 1;
         } else {
             g_cursor_visible = 0;
@@ -137,13 +176,24 @@ static void apply_pad(const SceCtrlData &pad)
     g_xy_buf = inv & 0x2C00u; /* X, Y, debug only: PAD_Read ORs this with KEYINPUT, where 0x0040 is UP */
 
     /* Update TP auto-sampling ring buffer if active. */
-    if (g_tp_ring && g_tp_count > 0) {
-        g_tp_latest = (g_tp_latest + 1) % (int32_t)g_tp_count;
-        TPData *d = &g_tp_ring[g_tp_latest];
-        d->x = g_touch_down ? (uint16_t)((int)g_cursor_x << 4) : 0;
-        d->y = g_touch_down ? (uint16_t)((int)g_cursor_y << 4) : 0;
-        d->touch = (uint16_t)(g_touch_down ? 1 : 0);
-        d->validity = 0;
+    sample_touch(touch_x, touch_y);
+}
+
+/* The microphone of Balloon Racing: silence, or while a button is held what BlowDetector.cpp takes for wind (as in
+ * upstream's pc/frontend/platform.cpp): as loud as can be, short waves of 5 samples and now and then one of 32. */
+static uint8_t *g_mic_buffer = NULL;
+static uint32_t g_mic_size = 0, g_mic_at = 0, g_mic_wave = 0;
+static uint8_t g_mic_silence = 0;
+
+static void sample_microphone(void)
+{
+    if (!g_mic_buffer)
+        return;
+    for (int i = 0; i < 8000 / 60; i++) {
+        int high = g_mic_wave < 32 ? g_mic_wave < 16 : (g_mic_wave - 32) % 5 < 3;
+        g_mic_wave = (g_mic_wave + 1) % 640;
+        g_mic_buffer[g_mic_at] = (uint8_t)((!g_blowing ? 0 : high ? 127 : -127) + g_mic_silence);
+        g_mic_at = (g_mic_at + 1) % g_mic_size;
     }
 }
 
@@ -317,6 +367,7 @@ void psp_input_poll(void)
 
     pad.Buttons |= scripted_buttons();
     apply_pad(pad);
+    sample_microphone();
     log_first_presses(pad);
 }
 
@@ -324,6 +375,29 @@ extern "C" {
 
 u16 psp_pad_keyinput_read(void) { return g_keyinput; }
 u16 psp_pad_xy_read(void) { return g_xy_buf; }
+
+void MIC_Init() { g_mic_buffer = NULL; }
+
+MICResult MIC_StartAutoSampling(const MICAutoParam *param)
+{
+    /* The game only records 8-bit samples. */
+    g_mic_buffer = param->size > 0 ? (uint8_t *)param->buffer : NULL;
+    g_mic_size = param->size;
+    g_mic_at = g_mic_wave = 0;
+    g_mic_silence = param->type == MIC_SAMPLING_TYPE_8BIT ? 128 : 0;
+    if (g_mic_buffer)
+        memset(g_mic_buffer, g_mic_silence, g_mic_size);
+    return MIC_RESULT_SUCCESS;
+}
+
+MICResult MIC_StopAutoSampling()
+{
+    g_mic_buffer = NULL;
+    return MIC_RESULT_SUCCESS;
+}
+
+/* Never NULL while it records: the game looks at what is before this address. */
+void *MIC_GetLastSamplingAddress() { return g_mic_buffer ? g_mic_buffer + g_mic_at : NULL; }
 
 /* Nitro TP (Touch Panel) native implementation */
 void TP_Init()

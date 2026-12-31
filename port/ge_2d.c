@@ -244,6 +244,12 @@ static void ensure_bg_t8_page(int eng, int p)
     update_swizzled_t8_atlas(g_bg_t8[eng][p], g_bg_t8_row_hash[eng][p], vram + off, sz, g_bg_t8_used[eng][p]);
 }
 
+/* sceGuScissor wants a width and a height; the renderer thinks in corners. */
+static void set_clip(int x0, int y0, int x1, int y1)
+{
+    sceGuScissor(x0, y0, x1 - x0, y1 - y0);
+}
+
 static void ensure_obj_t4_page(int eng, int p)
 {
     if (p < 0 || p >= OBJ_T4_PAGES || g_obj_t4_checked[eng][p] == g_2d_frame_stamp)
@@ -885,6 +891,25 @@ static void draw_affine_ext_bg(int eng, int bg, uint32_t dispcnt, uint16_t bgcnt
 static const uint8_t k_oam_w[3][4] = { { 8, 16, 32, 64 }, { 16, 32, 32, 64 }, {  8,  8, 16, 32 } };
 static const uint8_t k_oam_h[3][4] = { { 8, 16, 32, 64 }, {  8,  8, 16, 32 }, { 16, 32, 32, 64 } };
 
+/* Alpha blending as BLDCNT and BLDALPHA want it. The PSP can't tell which layer is below, so it blends with whatever is
+ * there. Only for the minigames (both screens shown): the levels were matched without it. */
+static int ds_blend_begin(uint32_t io_base, uint32_t first_layer)
+{
+    uint16_t cnt = *(const volatile uint16_t *)(g_ds_io + io_base + 0x50u);
+    uint16_t alpha = *(const volatile uint16_t *)(g_ds_io + io_base + 0x52u);
+    if (!psp_screen_state()->both_screens || (cnt & 0x3F00u) == 0)
+        return 0;
+    /* Translucent sprites (first_layer 0) blend in every mode. */
+    if (first_layer != 0 && ((cnt & 0xC0u) != 0x40u || !(cnt & first_layer)))
+        return 0;
+    uint32_t a = alpha & 31u, b = (alpha >> 8) & 31u;
+    a = (a > 16u ? 16u : a) * 255u / 16u;
+    b = (b > 16u ? 16u : b) * 255u / 16u;
+    sceGuEnable(GU_BLEND);
+    sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, a * 0x010101u, b * 0x010101u);
+    return 1;
+}
+
 /* Render OAM sprites matching a given DS priority (0..3) */
 static void draw_oam_priority(int eng, int prio, uint32_t dispcnt,
                               int dst_x, int dst_y, int dst_w, int dst_h,
@@ -894,6 +919,7 @@ static void draw_oam_priority(int eng, int prio, uint32_t dispcnt,
     int is_1d = (dispcnt & 0x10u) != 0;
     int boundary_shift = is_1d ? ((dispcnt >> 20) & 3) : 0; /* 0=32B, 1=64B, 2=128B, 3=256B */
     uint32_t tile_step_bytes = 32u << boundary_shift;
+    uint32_t tile_mask = eng == 0 ? sizeof(g_ds_vram_obj) - 1u : psp_sub_obj_mask();
 
     float sx = (float)dst_w / view_w;
     float sy = (float)dst_h / 192.0f;
@@ -966,6 +992,7 @@ static void draw_oam_priority(int eng, int prio, uint32_t dispcnt,
 
         uint32_t tile_num = a2 & 0x3FFu;
         uint32_t byte_off = is_1d ? (tile_num * tile_step_bytes) : (tile_num * 32u);
+        byte_off &= tile_mask;
         int pal = (a2 >> 12) & 15;
 
         int tiles_x = sw >> 3;
@@ -973,7 +1000,8 @@ static void draw_oam_priority(int eng, int prio, uint32_t dispcnt,
 
         /* Blend for XLU sprites */
         uint32_t vcol = 0xFFFFFFFFu;
-        if (mode == 1) {
+        if (mode == 1 && ds_blend_begin(eng == 0 ? 0u : 0x1000u, 0)) {
+        } else if (mode == 1) {
             sceGuEnable(GU_BLEND);
             sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
             vcol = 0xC0FFFFFFu;
@@ -1291,7 +1319,7 @@ void ge_2d_render_engine(int eng, int dst_x, int dst_y, int dst_w, int dst_h,
     g_2d_frame_stamp++;
     refresh_palettes();
 
-    sceGuScissor(dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
+    set_clip(dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
 
     /* Backdrop color (BG palette index 0) */
     uint16_t bd555 = *(const uint16_t *)(g_ds_pltt + eng * 0x400);
@@ -1326,10 +1354,11 @@ void ge_2d_render_engine(int eng, int dst_x, int dst_y, int dst_w, int dst_h,
             if ((bgcnt[b] & 3) != prio) continue;
             int nw = compute_ds_window_rects(dispcnt, io_base, b, dst_x, dst_y, dst_w, dst_h, view_w, shift_x, wrects);
             for (int wi = 0; wi < nw; wi++) {
-                sceGuScissor(wrects[wi].x0, wrects[wi].y0, wrects[wi].x1, wrects[wi].y1);
+                set_clip(wrects[wi].x0, wrects[wi].y0, wrects[wi].x1, wrects[wi].y1);
                 if (b == 0 && bg0_is_3d) {
                     ge_3d_render(dst_x, dst_y, dst_w, dst_h, view_w, game_w_3d, shift_x);
                 } else {
+                    int blends = ds_blend_begin(io_base, 1u << b);
                     int is_affine = 0, is_ext = 0;
                     if (b == 2 && (bg_mode == 2 || bg_mode == 4)) { is_affine = 1; is_ext = 0; }
                     else if (b == 2 && bg_mode == 5)              { is_affine = 1; is_ext = 1; }
@@ -1343,18 +1372,20 @@ void ge_2d_render_engine(int eng, int dst_x, int dst_y, int dst_w, int dst_h,
                         draw_text_bg(eng, b, dispcnt, bgcnt[b], scroll_x[b], scroll_y[b],
                                      dst_x, dst_y, dst_w, dst_h, view_w, shift_x, &terrain);
                     }
+                    if (blends)
+                        sceGuDisable(GU_BLEND);
                 }
             }
         }
         if (obj_en) {
             int nw = compute_ds_window_rects(dispcnt, io_base, 4, dst_x, dst_y, dst_w, dst_h, view_w, shift_x, wrects);
             for (int wi = 0; wi < nw; wi++) {
-                sceGuScissor(wrects[wi].x0, wrects[wi].y0, wrects[wi].x1, wrects[wi].y1);
+                set_clip(wrects[wi].x0, wrects[wi].y0, wrects[wi].x1, wrects[wi].y1);
                 draw_oam_priority(eng, prio, dispcnt, dst_x, dst_y, dst_w, dst_h, view_w, shift_x);
             }
         }
     }
-    sceGuScissor(dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
+    set_clip(dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
 
     /* BLDCNT brightness fade (mode 2 = brighten to white, mode 3 = darken to black; used by Fader!) */
     uint16_t bldcnt = *(const volatile uint16_t *)(g_ds_io + io_base + 0x50u);

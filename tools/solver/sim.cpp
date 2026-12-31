@@ -29,6 +29,7 @@
 #include "Game/StageProgress.hpp"
 #include "Nitro/Gx.hpp"
 #include "Nitro/G3d.hpp"
+#include "Nitro/Mic.hpp"
 #include "Nitro/Pad.hpp"
 #include "Nitro/SndDriver.hpp"
 #include "Player/Player.hpp"
@@ -777,9 +778,14 @@ void psp_input_poll(void)
     g_xy = ~keys & 0x2C00;
 }
 
-void psp_input_set_touch_mode(int, int) {}
+void psp_input_set_touch_mode(int, int, int) {}
 u16 psp_pad_keyinput_read(void) { return g_keyinput; }
 u16 psp_pad_xy_read(void) { return g_xy; }
+
+void MIC_Init() {}
+MICResult MIC_StartAutoSampling(const MICAutoParam *) { return MIC_RESULT_SUCCESS; }
+MICResult MIC_StopAutoSampling() { return MIC_RESULT_SUCCESS; }
+void *MIC_GetLastSamplingAddress() { return NULL; }
 
 /* As on the PSP with a bot: the ring keeps the "not touched" samples that TP_RequestAutoSamplingStartAsync put there. */
 void TP_Init() { g_tp_ring = NULL; g_tp_count = 0; g_tp_latest = 0; }

@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define NSMB_PSP_BUILD_NUM 13
+#define NSMB_PSP_BUILD_NUM 14
 
 /* Nitro OSThread stacks are carved out of the PSP main thread's own stack: the firmware switches the
  * console off when a system call is made with $sp outside the calling thread's stack (PPSSPP does not check). */
@@ -51,7 +51,7 @@ int  psp_save_write(uint32_t offset, const void *src, uint32_t size);
 /* Input & Touch (psp_input.cpp) */
 void psp_input_init(void);
 void psp_input_poll(void);
-void psp_input_set_touch_mode(int bottom_menu, int both_screens);
+void psp_input_set_touch_mode(int bottom_menu, int both_screens, int back_arrow);
 void psp_input_get_cursor(int *x, int *y, int *visible, int *pressed);
 int  psp_input_sub_peek(void);
 int  psp_input_osd_enabled(void);

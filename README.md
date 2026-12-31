@@ -10,6 +10,10 @@ This is an unofficial fan project, not affiliated with or endorsed by Nintendo o
 
 Runs on real hardware. On a PSP the built-in bot has beaten 80 of the 86 levels at about 60 game frames per second (build 12, several runs). It has no inputs for 7-8, 7-9, 8-2, 8-9, 8-10 and 8-12, so these are untested. Manual play has been tested much less.
 
+All 18 one-player minigames start, run and quit on a PSP at about 60 frames per second (build 14); none has been played to its end by hand.
+
+Mario vs. Luigi and the minigames' Vs. Battle do not work: they need a link between two consoles, which the port does not have. Mario vs. Luigi reports an interrupted connection, Vs. Battle stays in the menu.
+
 A PSP with 64 MB of memory (PSP-2000 or later) and custom firmware are required.
 
 ## Builder (Windows x64)
@@ -47,6 +51,16 @@ python tools/builder.py --package      # the builder above (needs PyInstaller)
 
 Copy the `NSMB` folder to `ms0:/PSP/GAME/` and put your ROM next to `EBOOT.PBP` as `nsmb.nds`.
 The save is written to `SAVES/nsmb.sav` in the same folder, the log to `nsmb_psp.log`.
+
+## Minigame controls
+
+| PSP | Minigames |
+|---|---|
+| D-pad, analog stick | Move the pointer |
+| Circle, R | Touch (hold to drag) |
+| Cross | Back; in a game, pause |
+| L, Triangle, Square | Blow into the microphone (Balloon Racing) |
+| START | Pause |
 
 ## Automated runs
 

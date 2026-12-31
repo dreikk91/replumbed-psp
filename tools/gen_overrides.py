@@ -351,6 +351,20 @@ u32  CP_GetSqrtResult32();
         ],
     )
 
+    # Minigame/Banner.cpp: "Go!", "Finish" and so on are unpacked into the sprites' tiles
+    patch_file(
+        DECOMP_SRC / "Minigame" / "Banner.cpp",
+        OVR_SRC / "Minigame" / "Banner.cpp",
+        [
+            (
+                "#define MAIN_SPRITE_TILES 0x6400000     // the hardware's addresses\n"
+                "#define SUB_SPRITE_TILES 0x6600000",
+                "#define MAIN_SPRITE_TILES GX_VRAM_OBJ\n"
+                "#define SUB_SPRITE_TILES GXS_VRAM_OBJ",
+            ),
+        ],
+    )
+
     # Game/ErrorScreen.cpp: avoid raw 0x023FF000 stack walk
     patch_file(
         DECOMP_SRC / "Game" / "ErrorScreen.cpp",

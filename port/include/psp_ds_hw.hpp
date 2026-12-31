@@ -17,7 +17,8 @@ extern u8 g_ds_pltt[0x800];        /* 0x05000000 .. 0x050007FF (2 KB: Main BG+OB
 extern u8 g_ds_oam[0x800];         /* 0x07000000 .. 0x070007FF (2 KB: Main OAM, Sub OAM) */
 
 extern u8 g_ds_vram_bg[0x80000];   /* 0x06000000 (512 KB Main BG) */
-extern u8 g_ds_vram_sbg[0x20000];  /* 0x06200000 (128 KB Sub BG) */
+/* 128 KB, and what the DS mirrors behind them: Mario's Slides keeps the end of its saved drawing there. */
+extern u8 g_ds_vram_sbg[0x24000];  /* 0x06200000 (Sub BG) */
 extern u8 g_ds_vram_obj[0x40000];  /* 0x06400000 (256 KB Main OBJ) */
 extern u8 g_ds_vram_sobj[0x20000]; /* 0x06600000 (128 KB Sub OBJ) */
 extern u8 g_ds_vram_lcdc[0xA4000]; /* 0x06800000 (656 KB LCDC flat view) */
@@ -33,6 +34,9 @@ extern volatile u32 g_ds_texpltt_gen;
 extern volatile u32 g_ds_bg_gen[2];
 extern volatile u32 g_ds_obj_gen[2];
 extern volatile u32 g_ds_pltt_gen;
+
+/* How far the sub engine's sprite tiles reach before they repeat: bank I has only 16 KB. */
+u32 psp_sub_obj_mask(void);
 
 /* Special hardware register hooks. */
 void psp_gx_fifo_write(u32 value);

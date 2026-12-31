@@ -89,13 +89,46 @@ u32 GX_ResetBankForSubBGExtPltt()   { REG_DB_DISPCNT &= ~GX_DISPCNT_BG_EXT_PLTT;
 u32 GX_ResetBankForSubOBJExtPltt()  { REG_DB_DISPCNT &= ~GX_DISPCNT_OBJ_EXT_PLTT; return GXi_ResetBanks(&GXi_Banks.subOBJExtPltt); }
 
 /* Set bank APIs */
-void GX_SetBankForLCDC(s32 b)       { GXi_Banks.lcdc = (u16)b; }
+/* The sub engine's sprites live in bank D or in bank I (16 KB), and the minigames switch between the two: the game's
+ * own tiles stay in D while I holds the pause buttons. Here both share one buffer, so the part they have in common is
+ * put aside for the bank that goes and brought back for the one that comes. */
+#define SUB_OBJ_SHARED 0x4000u
+static u8 g_sub_obj_aside[2][SUB_OBJ_SHARED];
+static u16 g_sub_obj_bank = 0;       /* the last one mapped; stays when the bank is only disabled */
+
+static void forget_sub_obj_banks()
+{
+    memset(g_sub_obj_aside, 0, sizeof(g_sub_obj_aside));
+    g_sub_obj_bank = 0;
+}
+
+static void switch_sub_obj_bank(u16 bank)
+{
+    if (bank == 0) return;
+    if (g_sub_obj_bank != 0) {
+        int from = g_sub_obj_bank == GX_VRAM_I, to = bank == GX_VRAM_I;
+        if (from != to) {
+            memcpy(g_sub_obj_aside[from], g_ds_vram_sobj, SUB_OBJ_SHARED);
+            memcpy(g_ds_vram_sobj, g_sub_obj_aside[to], SUB_OBJ_SHARED);
+        }
+    }
+    g_sub_obj_bank = bank;
+}
+
+u32 psp_sub_obj_mask(void) { return g_sub_obj_bank == GX_VRAM_I ? SUB_OBJ_SHARED - 1 : sizeof(g_ds_vram_sobj) - 1; }
+
+void GX_SetBankForLCDC(s32 b)
+{
+    GXi_Banks.lcdc = (u16)b;
+    if (b == GX_VRAM_ALL)            /* only done to clear all of it */
+        forget_sub_obj_banks();
+}
 void GX_SetBankForBG(s32 b)         { GXi_Banks.bg = (u16)b; g_ds_bg_gen[0]++; }
 void GX_SetBankForOBJ(s32 b)        { GXi_Banks.obj = (u16)b; g_ds_obj_gen[0]++; }
 void GX_SetBankForTex(s32 b)        { GXi_Banks.tex = (u16)b; G3X_Texture(b != 0); g_ds_tex_gen++; }
 void GX_SetBankForTexPltt(s32 b)    { GXi_Banks.texPltt = (u16)b; g_ds_texpltt_gen++; }
 void GX_SetBankForSubBG(s32 b)      { GXi_Banks.subBG = (u16)b; g_ds_bg_gen[1]++; }
-void GX_SetBankForSubOBJ(s32 b)     { GXi_Banks.subOBJ = (u16)b; g_ds_obj_gen[1]++; }
+void GX_SetBankForSubOBJ(s32 b)     { switch_sub_obj_bank((u16)b); GXi_Banks.subOBJ = (u16)b; g_ds_obj_gen[1]++; }
 void GX_SetBankForBGExtPltt(s32 b)
 {
     GXi_Banks.bgExtPltt = (u16)b;
@@ -181,6 +214,7 @@ void GX_EndLoadOBJExtPltt() { GX_SetBankForOBJExtPltt(g_saved_objext_banks); g_s
 void psp_vram_reset(void)
 {
     memset(&GXi_Banks, 0, sizeof(GXi_Banks));
+    forget_sub_obj_banks();
     GXi_VRamLockID = 0;
     GXi_DmaChannel = 3;
     GXi_DispMode = 0;

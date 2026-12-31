@@ -351,6 +351,48 @@ void psp_ge_shutdown(void)
     g_ge_ready = 0;
 }
 
+/* Minigames with 3D on both screens: the DS draws one screen per frame and captures it, and the sub engine shows that
+ * capture on the other screen, as a bitmap in background 2 or as bitmap sprites. */
+static int sub_shows_capture(void)
+{
+    if (!(*(const volatile uint32_t *)(g_ds_io + 0x64) & 0x80000000u)) /* DISPCAPCNT */
+        return 0;
+    uint32_t dispcnt = *(const volatile uint32_t *)(g_ds_io + 0x1000);
+    uint16_t bg2cnt = *(const volatile uint16_t *)(g_ds_io + 0x100C);
+    if ((dispcnt & 0x400u) && (dispcnt & 7u) == 5 && (bg2cnt & 0x84u) == 0x84u)
+        return 1;
+    return (dispcnt & 0x1000u) && (*(const uint16_t *)(g_ds_oam + 0x400) & 0xC00u) == 0xC00u;
+}
+
+/* The capture is what the main engine drew at this very place one frame ago, so it is still in the last framebuffer. */
+static void copy_from_last_frame(int x, int y, int w, int h)
+{
+    enum { STRIP = 32 };
+    int n = 2 * ((w + STRIP - 1) / STRIP);
+    GeVtx2DTex *v = (GeVtx2DTex *)ge_alloc_verts((unsigned int)n * sizeof(GeVtx2DTex));
+    if (!v) return;
+    int nv = 0;
+    for (int sx = x; sx < x + w; sx += STRIP) {
+        int ex = sx + STRIP < x + w ? sx + STRIP : x + w;
+        v[nv++] = (GeVtx2DTex){ (int16_t)sx, (int16_t)y, 0xFFFFFFFFu, (int16_t)sx, (int16_t)y, 0 };
+        v[nv++] = (GeVtx2DTex){ (int16_t)ex, (int16_t)(y + h), 0xFFFFFFFFu, (int16_t)ex, (int16_t)(y + h), 0 };
+    }
+    ge_commit_verts(v, (unsigned int)nv * sizeof(GeVtx2DTex));
+    sceGuScissor(x, y, w, h);
+    sceGuEnable(GU_TEXTURE_2D);
+    sceGuDisable(GU_BLEND);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDisable(GU_DITHER);    /* dithered already */
+    sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
+    sceGuTexImage(0, 512, 512, BUF_W, (uint8_t *)sceGeEdramGetAddr() + k_fb_off[(g_draw_fb + 2) % 3]);
+    sceGuTexFlush();
+    sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
+    sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, nv, NULL, v);
+    sceGuEnable(GU_DITHER);
+}
+
 void psp_ge_render_frame(void)
 {
     if (!g_ge_ready)
@@ -390,8 +432,14 @@ void psp_ge_render_frame(void)
         /* Minigames: show both DS screens side-by-side (240x180 each, centered vertically) */
         int sw = 240, sh = 180;
         int sy = (SCR_H - sh) / 2;
-        ge_2d_render_engine(top_eng, 0,   sy, sw, sh, 256.0f, 0.0f, 0, top_eng == 0, 256.0f);
-        ge_2d_render_engine(bot_eng, 240, sy, sw, sh, 256.0f, 0.0f, 0, bot_eng == 0, 256.0f);
+        int captured = sub_shows_capture();
+        for (int bottom = 0; bottom < 2; bottom++) {
+            int eng = bottom ? bot_eng : top_eng;
+            if (eng == 1 && captured)
+                copy_from_last_frame(bottom * 240, sy, sw, sh);
+            else
+                ge_2d_render_engine(eng, bottom * 240, sy, sw, sh, 256.0f, 0.0f, 0, eng == 0, 256.0f);
+        }
     } else if (psp_input_sub_peek()) {
         /* User toggled Sub-screen peek (L+SELECT): show bottom screen full-height centered */
         int sw = 362, sh = SCR_H;
