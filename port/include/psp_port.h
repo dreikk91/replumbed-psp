@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define NSMB_PSP_BUILD_NUM 12
+#define NSMB_PSP_BUILD_NUM 13
 
 /* Nitro OSThread stacks are carved out of the PSP main thread's own stack: the firmware switches the
  * console off when a system call is made with $sp outside the calling thread's stack (PPSSPP does not check). */

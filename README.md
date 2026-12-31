@@ -10,10 +10,6 @@ This is an unofficial fan project, not affiliated with or endorsed by Nintendo o
 
 Runs on real hardware. On a PSP the built-in bot has beaten 80 of the 86 levels at about 60 game frames per second (build 12, several runs). It has no inputs for 7-8, 7-9, 8-2, 8-9, 8-10 and 8-12, so these are untested. Manual play has been tested much less.
 
-Known issues:
-
-- The game's clock starts over after about 71 minutes; the effect has not been tested.
-
 A PSP with 64 MB of memory (PSP-2000 or later) and custom firmware are required.
 
 ## Builder (Windows x64)

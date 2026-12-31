@@ -10,6 +10,7 @@ typedef struct { SceSize size; void *stack; int stackSize; } SceKernelThreadInfo
 extern "C" {
 #endif
 unsigned int sceKernelGetSystemTimeLow(void);
+long long sceKernelGetSystemTimeWide(void);
 int sceKernelGetThreadId(void);
 int sceKernelReferThreadStatus(SceUID thread, SceKernelThreadInfo *info);
 int sceKernelDelayThread(unsigned int us);

@@ -203,6 +203,7 @@ uint64_t SIM_urem64(uint64_t a, uint64_t b) { return b == 0 ? a : a % b; }
 u8 sim_stack[PSP_MAIN_STACK_KB * 1024] __attribute__((aligned(64)));
 
 unsigned int sceKernelGetSystemTimeLow(void) { return 0; }
+long long sceKernelGetSystemTimeWide(void) { return 0; }
 int sceKernelGetThreadId(void) { return 1; }
 int sceKernelReferThreadStatus(SceUID, SceKernelThreadInfo *info)
 {

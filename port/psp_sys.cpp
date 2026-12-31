@@ -102,7 +102,7 @@ static u32 g_reg_ie  = 0;
 static u32 g_reg_if  = 0;
 static u16 g_reg_dispstat = 0;
 static volatile u32 g_vblank_count = 0;
-static uint32_t g_boot_time_us = 0;
+static uint64_t g_boot_time_us = 0;
 
 /* Alarms */
 struct OSAlarm {
@@ -715,7 +715,7 @@ void OS_WaitVBlankIntr()
 /* OS Tick (DS tick = 33.514 MHz / 64 = 523,656 Hz ~= 0.523656 ticks per microsecond) */
 void OS_InitTick()
 {
-    g_boot_time_us = sceKernelGetSystemTimeLow();
+    g_boot_time_us = sceKernelGetSystemTimeWide();
 }
 
 OSTick OS_GetTick()
@@ -725,7 +725,8 @@ OSTick OS_GetTick()
          * so FPS drops on PSP never disturb game timers, alarms, or TAS and bot sync. */
         return (OSTick)g_vblank_count * 8753ULL;
     }
-    uint32_t dt_us = sceKernelGetSystemTimeLow() - g_boot_time_us;
+    /* 64 bits: the low 32 alone start over after 71.6 minutes, and the game's ticks may not go back. */
+    uint64_t dt_us = sceKernelGetSystemTimeWide() - g_boot_time_us;
     return ((OSTick)dt_us * 523656ULL) / 1000000ULL;
 }
 
