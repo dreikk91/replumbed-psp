@@ -52,15 +52,43 @@ python tools/builder.py --package      # the builder above (needs PyInstaller)
 Copy the `NSMB` folder to `ms0:/PSP/GAME/` and put your ROM next to `EBOOT.PBP` as `nsmb.nds`.
 The save is written to `SAVES/nsmb.sav` in the same folder, the log to `nsmb_psp.log`.
 
-## Minigame controls
+## Controls
 
-| PSP | Minigames |
+### Menus, map and levels
+
+| PSP | DS | Action |
+|---|---|---|
+| D-pad, analog stick | D-pad | Move; choose in menus |
+| Circle | A | Jump; accept in menus |
+| Cross | B | Jump; back in menus |
+| Square, Triangle | Y, X | Hold to run; throw fireballs |
+| L, R | L, R | Look left or right, in levels and on the world map |
+| START | START | Pause |
+| Hold SELECT, press L | | Show the lower screen; again to go back |
+| Hold SELECT, press R | | Hide or show the line with the frame rate |
+
+This is the game's default layout. The other one in the game's options jumps with Circle and Triangle and runs with Cross and Square.
+
+**Stored item:** the DS drops it when you touch it on the lower screen. Here, hold SELECT and press L, move the pointer to the item (lower right) with the analog stick and press R. Then hold SELECT and press L again. The game does not stop meanwhile, and the stick moves Mario too.
+
+### Minigames
+
+Both DS screens are shown side by side; the pointer is on the lower one, to the right.
+
+| PSP | Action |
 |---|---|
 | D-pad, analog stick | Move the pointer |
 | Circle, R | Touch (hold to drag) |
 | Cross | Back; in a game, pause |
 | L, Triangle, Square | Blow into the microphone (Balloon Racing) |
 | START | Pause |
+
+### Bot and recorded movies
+
+| PSP | Action |
+|---|---|
+| Hold L+R while the game starts | Start the bot |
+| SELECT+START | Stop the bot or the movie |
 
 ## Automated runs
 

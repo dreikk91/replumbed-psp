@@ -7,7 +7,8 @@
  *   D-Pad / Analog Stick -> DS D-Pad
  * Minigames: D-Pad / Analog Stick move the pointer, Circle or R touches, Cross goes back (in a game: pause),
  *   L, Triangle or Square blow into the microphone.
- *   L / R    -> DS L / R (In-level: Select drops stored item; L+Select toggles Sub-screen peek; R+Select toggles OSD)
+ *   L / R    -> DS L / R. Hold Select, then L: the lower screen and back (the stick moves the pointer, R touches);
+ *   hold Select, then R: the OSD
  */
 #include <pspctrl.h>
 #include <pspiofilemgr.h>
@@ -61,7 +62,7 @@ void psp_input_set_touch_mode(int bottom_menu, int both_screens, int back_arrow)
     g_back_arrow = back_arrow;
     g_touch_mode_bottom = bottom_menu;
     g_touch_mode_both = both_screens;
-    g_cursor_visible = both_screens;
+    g_cursor_visible = both_screens || g_sub_peek;
 }
 
 void psp_input_get_cursor(int *x, int *y, int *visible, int *pressed)
