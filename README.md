@@ -12,7 +12,6 @@ Runs on real hardware. On a PSP the built-in bot has beaten 80 of the 86 levels 
 
 Known issues:
 
-- One freeze on entering level 3-7 during a long run; not reproduced, cause unknown.
 - The game's clock starts over after about 71 minutes; the effect has not been tested.
 
 A PSP with 64 MB of memory (PSP-2000 or later) and custom firmware are required.
