@@ -118,12 +118,22 @@ def package():
 
 def ask():
     from tkinter import Tk, filedialog
-    Tk().withdraw()
-    out = filedialog.askdirectory(title="Output folder for the NSMB folder")
+    window = Tk()
+    window.withdraw()
+    window.attributes("-topmost", True)  # or the dialogs can open behind the console
+    print("PSP builder for Replumbed. Two windows will ask you to choose files.\n")
+    print("Step 1 of 2: choose the OUTPUT FOLDER. The NSMB folder is created in it.", flush=True)
+    out = filedialog.askdirectory(parent=window, title="Step 1 of 2: output folder")
     if not out:
         raise SystemExit("No output folder chosen.")
-    rom = filedialog.askopenfilename(title="Your .nds file (Cancel to copy it yourself later)",
+    print(f"  {out}\n")
+    print("Step 2 of 2: choose your ROM, the .nds file of the USA version.")
+    print("  Cancel to copy it yourself later.", flush=True)
+    rom = filedialog.askopenfilename(parent=window, title="Step 2 of 2: your .nds file",
                                      filetypes=[("Nintendo DS ROM", "*.nds")])
+    window.destroy()
+    print(f"  {rom or 'skipped'}\n")
+    print("Building. The first run downloads about 100 MB and takes a few minutes.\n", flush=True)
     return Path(out), Path(rom) if rom else None
 
 

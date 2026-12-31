@@ -18,7 +18,7 @@ A PSP with 64 MB of memory (PSP-2000 or later) and custom firmware are required.
 
 ## Builder (Windows x64)
 
-Download `nsmb-psp-builder-windows-x64.zip` from the releases, extract it and run `nsmb-psp-builder.exe`. It asks for an output folder and, optionally, your `.nds` file. On the first run it downloads the PSP compiler (about 100 MB) and the upstream sources, then writes the `NSMB` folder. No Python or PSPDEV installation is needed.
+Download `nsmb-psp-builder-windows-x64.zip` from the releases, extract it and run `nsmb-psp-builder.exe`. It asks in two steps for an output folder and, optionally, your `.nds` file. On the first run it downloads the PSP compiler (about 100 MB) and the upstream sources, then writes the `NSMB` folder. No Python or PSPDEV installation is needed.
 
 From the command line: `nsmb-psp-builder.exe OUTPUT_FOLDER --rom GAME.nds`.
 
